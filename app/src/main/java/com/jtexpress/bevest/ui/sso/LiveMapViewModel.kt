@@ -43,12 +43,11 @@ class LiveMapViewModel @Inject constructor(
 ) : ViewModel() {
 
     private val siteId = MutableStateFlow<String?>(null)
-    private var started = false
 
     fun start(site: String?) {
-        if (started) return
-        started = true
-        siteId.value = site
+        if (siteId.value != site) {
+            siteId.value = site
+        }
     }
 
     val state: StateFlow<LiveMapState> = siteId.flatMapLatest { site ->

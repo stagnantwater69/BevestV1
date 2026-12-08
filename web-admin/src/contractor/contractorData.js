@@ -263,6 +263,8 @@ const toReading = (val) => {
     fallDetected: val.fallDetected === true,
     latitude: hasValidGps ? rawLat : null,
     longitude: hasValidGps ? rawLng : null,
+    locationSource: hasValidGps && typeof val.locationSource === 'string' ? val.locationSource.toUpperCase() : null,
+    locationAccuracyM: hasValidGps ? num(val.locationAccuracyM) : null,
     gpsSats: num(val.gpsSats),
     battery: num(val.battery),
     safetyResponse: upper(val.safetyResponse, 'NONE'),

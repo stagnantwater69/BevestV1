@@ -1,9 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   FiLogIn, FiMenu, FiX,
   FiShield, FiActivity, FiMapPin, FiBell, FiPlus, FiMinus,
-  FiCheckCircle, FiCpu, FiSmartphone, FiMonitor, FiPhone,
-  FiMail, FiTarget, FiLayers, FiSend
+  FiCheckCircle, FiUsers, FiAlertTriangle, FiPhone,
+  FiMail, FiLayers, FiSend, FiClipboard, FiSettings
 } from 'react-icons/fi';
 import { collection, addDoc } from 'firebase/firestore';
 import { db } from './firebase';
@@ -35,24 +35,77 @@ const CAROUSEL_SLIDES = [
 const CAPABILITIES = [
   {
     id: 'vitals',
-    title: 'Real-Time Heart Rate & Body Temperature Monitoring',
-    body: 'Continuously measures worker heart rate (BPM) using an integrated MAX30102 pulse oximeter and body temperature (°C) via a DS18B20 thermal probe. Alerts trigger automatically when readings enter warning or danger zones based on worker age.'
+    title: 'Real-Time Heart Rate & Body Temperature Tracking',
+    body: 'Continuously checks each worker\'s heart rate and body temperature throughout their shift. Warnings go out automatically if a worker\'s readings enter unsafe levels for their age group.'
   },
   {
     id: 'fall',
-    title: 'Automated Fall & Motion Detection (MPU6050 IMU)',
-    body: 'Detects free-fall events, severe impacts, and prolonged worker immobility using a 6-DoF accelerometer and gyroscope. Instant emergency flags and local buzzer sirens activate within milliseconds of a fall.'
+    title: 'Automatic Fall & Movement Detection',
+    body: 'Watches for sudden drops, hard impacts, or a worker staying completely still for too long. If a fall occurs, the vest sounds an alert and notifies the safety team right away.'
   },
   {
     id: 'gnss',
-    title: 'Multi-GNSS Outdoor Site Location Tracking (NEO-M8N)',
-    body: 'Tracks real-time coordinates across GPS, GLONASS, Galileo, and SBAS constellations so Site Safety Officers can pinpoint workers immediately on live site maps during an incident.'
+    title: 'Live Jobsite Location Tracking',
+    body: 'Uses built-in location tracking so Site Safety Officers can quickly find where a worker is on the jobsite map whenever urgent help is needed.'
   },
   {
     id: 'safety-handshake',
-    title: 'Two-Way Safety Response & Physical SOS Button',
-    body: 'Safety Officers can ping a vest remotely to trigger a 15-second safety check alarm. Workers respond with a single click on the vest button or hold it for 3 seconds to send an urgent Worker SOS trigger.'
+    title: 'Quick Check-Ins & Emergency SOS Button',
+    body: 'Site Safety Officers can send a safety check-in alert to a worker\'s vest at any time. The worker simply presses the vest button to confirm they are okay, or holds it down for 3 seconds to call for emergency help.'
   }
+];
+
+const OBJECTIVES = [
+  {
+    num: '01',
+    icon: FiClipboard,
+    title: 'Identify On-Site Safety Challenges',
+    text: 'To gather data on the challenges and difficulties encountered by construction workers, foremen, and site safety officers in monitoring workers\' physiological conditions and responding to emergencies on construction sites.'
+  },
+  {
+    num: '02',
+    icon: FiSettings,
+    title: 'Define System Requirements',
+    text: 'To determine the functional and technical requirements of the BeVest system, including wearable sensors, data transmission, and real-time monitoring features for construction safety management.'
+  },
+  {
+    num: '03',
+    icon: FiLayers,
+    title: 'Build the Integrated Safety Vest',
+    text: 'To develop the BeVest system by integrating heart rate and body temperature monitoring, motion detection, fall detection, GPS-based location tracking, the safety response button, and a live monitoring dashboard using IoT technology.'
+  },
+  {
+    num: '04',
+    icon: FiBell,
+    title: 'Automate Safety Response Alerts',
+    text: 'To implement a Safety Response Feature that is automatically triggered when predefined physiological thresholds are exceeded or a fall is detected.'
+  }
+];
+
+const SCOPE_ITEMS = [
+  {
+    icon: FiShield,
+    title: 'Wearable Safety Monitoring System',
+    text: 'Development of BeVest, an IoT-based wearable safety monitoring system designed to improve worker safety in construction environments.'
+  },
+  {
+    icon: FiUsers,
+    title: 'Four Major User Roles',
+    text: 'Consists of four major user roles: Administrator; Contractors; Site Safety Officers; Construction Workers and Foremen.'
+  },
+  {
+    icon: FiActivity,
+    title: 'Real-Time Monitoring & Emergency Alerts',
+    text: 'Provides real-time monitoring of workers\' heart rate and body temperature, motion and fall detection, GPS-based location tracking, and emergency notifications through a wearable safety vest equipped with a safety response button.'
+  }
+];
+
+const LIMITATIONS = [
+  'External factors such as internet connectivity, GPS signal availability, and battery life.',
+  'Heart rate and body temperature readings are intended solely for monitoring purposes.',
+  'Motion detection and fall detection are designed to monitor work incidents based on predefined sensor thresholds, and may not detect every incident with complete accuracy.',
+  'GPS module provides only the worker\'s approximate location.',
+  'Effectiveness of the safety response button depends on the worker\'s physical ability to respond at the time an alert is generated.'
 ];
 
 const HomePage = ({ onNavigateLogin }) => {
@@ -62,6 +115,9 @@ const HomePage = ({ onNavigateLogin }) => {
   const [activeNav, setActiveNav] = useState('home');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [openAccordion, setOpenAccordion] = useState('vitals');
+  const [isScrolled, setIsScrolled] = useState(false);
+  const [headerSpacerHeight, setHeaderSpacerHeight] = useState(140);
+  const headerShellRef = useRef(null);
 
   // Order Now Modal state
   const [showOrderModal, setShowOrderModal] = useState(false);
@@ -82,6 +138,44 @@ const HomePage = ({ onNavigateLogin }) => {
       setCurrentSlide((prev) => (prev + 1) % CAROUSEL_SLIDES.length);
     }, 5000);
     return () => clearInterval(timer);
+  }, []);
+
+  // Keep fixed header spacer sized to the unscrolled header height without causing scroll jump
+  useEffect(() => {
+    const el = headerShellRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const updateHeight = () => {
+      if (window.scrollY <= 50 && el) {
+        setHeaderSpacerHeight(el.offsetHeight);
+      }
+    };
+    updateHeight();
+    const observer = new ResizeObserver(updateHeight);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  // Track scroll state for minimized sticky header + active section highlight
+  useEffect(() => {
+    const sectionIds = ['home', 'objectives', 'scope', 'contact'];
+    const handleScroll = () => {
+      const y = window.scrollY;
+      setIsScrolled(y > 50);
+
+      const triggerOffset = 140;
+      let current = 'home';
+      for (const id of sectionIds) {
+        const el = document.getElementById(id);
+        if (el && el.getBoundingClientRect().top <= triggerOffset) {
+          current = id;
+        }
+      }
+      setActiveNav(current);
+    };
+
+    handleScroll();
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleScroll);
   }, []);
 
   const scrollToSection = (sectionId) => {
@@ -143,107 +237,116 @@ const HomePage = ({ onNavigateLogin }) => {
 
   return (
     <div className="bevest-home-page">
-      {/* 1. TOP UTILITY HEADER BAR (White) */}
-      <header className="home-topbar">
-        <div className="home-container home-topbar-inner">
-          <div className="home-brand" onClick={() => scrollToSection('home')}>
-            <img src={logo} alt="BeVest Logo" className="home-brand-logo" />
-            <div className="home-brand-text">
-              <div className="home-brand-name">
-                Be<span>Vest</span>
+      {/* FIXED HEADER & NAVIGATION SHELL (Minimizes cleanly on scroll) */}
+      <div
+        ref={headerShellRef}
+        className={`home-header-shell ${isScrolled ? 'scrolled' : ''}`}
+      >
+        {/* 1. TOP UTILITY HEADER BAR (White) */}
+        <header className="home-topbar">
+          <div className="home-container home-topbar-inner">
+            <div className="home-brand" onClick={() => scrollToSection('home')}>
+              <img src={logo} alt="BeVest Logo" className="home-brand-logo" />
+              <div className="home-brand-text">
+                <div className="home-brand-name">
+                  Be<span>Vest</span>
+                </div>
+                <span className="home-brand-tagline">Monitor · Protect · Save Lives</span>
               </div>
-              <span className="home-brand-tagline">Monitor · Protect · Save Lives</span>
+            </div>
+
+            <div className="home-topbar-right">
+              <div className="home-info-list">
+                <div className="home-info-item">
+                  <span className="home-info-label">Call Us</span>
+                  <a
+                    href={`tel:${(webpageConfig.callUs || '').replace(/\s+/g, '')}`}
+                    className="home-info-value"
+                  >
+                    {webpageConfig.callUs}
+                  </a>
+                </div>
+
+                <div className="home-info-item">
+                  <span className="home-info-label">Email Us</span>
+                  <a
+                    href={`mailto:${webpageConfig.emailUs || ''}`}
+                    className="home-info-value"
+                  >
+                    {webpageConfig.emailUs}
+                  </a>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className="home-login-btn"
+                onClick={onNavigateLogin}
+                aria-label="Login"
+                title="Login"
+              >
+                <FiLogIn /> <span className="home-login-text">Login</span>
+              </button>
             </div>
           </div>
+        </header>
 
-          <div className="home-topbar-right">
-            <div className="home-info-list">
-              <div className="home-info-item">
-                <span className="home-info-label">Call Us</span>
-                <a
-                  href={`tel:${(webpageConfig.callUs || '').replace(/\s+/g, '')}`}
-                  className="home-info-value"
-                >
-                  {webpageConfig.callUs}
-                </a>
-              </div>
-
-              <div className="home-info-item">
-                <span className="home-info-label">Email Us</span>
-                <a
-                  href={`mailto:${webpageConfig.emailUs || ''}`}
-                  className="home-info-value"
-                >
-                  {webpageConfig.emailUs}
-                </a>
-              </div>
-            </div>
-
+        {/* 2. DARK NAVIGATION BAR */}
+        <nav className="home-navbar" aria-label="Primary Navigation">
+          <div className="home-container home-navbar-inner">
             <button
               type="button"
-              className="home-login-btn"
-              onClick={onNavigateLogin}
-              aria-label="Login"
-              title="Login"
+              className="home-mobile-menu-btn"
+              onClick={() => setMobileNavOpen(!mobileNavOpen)}
+              aria-label="Toggle Menu"
+              aria-expanded={mobileNavOpen}
             >
-              <FiLogIn /> <span className="home-login-text">Login</span>
+              {mobileNavOpen ? <FiX /> : <FiMenu />}
+              <span className="home-mobile-menu-label">Menu</span>
             </button>
+
+            <ul className={`home-nav-links ${mobileNavOpen ? 'open' : ''}`}>
+              <li>
+                <button
+                  type="button"
+                  className={`home-nav-link ${activeNav === 'home' ? 'active' : ''}`}
+                  onClick={() => scrollToSection('home')}
+                >
+                  Home
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  className={`home-nav-link ${activeNav === 'objectives' ? 'active' : ''}`}
+                  onClick={() => scrollToSection('objectives')}
+                >
+                  Objectives
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  className={`home-nav-link ${activeNav === 'scope' ? 'active' : ''}`}
+                  onClick={() => scrollToSection('scope')}
+                >
+                  Scope &amp; Limitations
+                </button>
+              </li>
+              <li>
+                <button
+                  type="button"
+                  className={`home-nav-link ${activeNav === 'contact' ? 'active' : ''}`}
+                  onClick={() => scrollToSection('contact')}
+                >
+                  Contact
+                </button>
+              </li>
+            </ul>
           </div>
-        </div>
-      </header>
-
-      {/* 2. DARK NAVIGATION BAR */}
-      <nav className="home-navbar" aria-label="Primary Navigation">
-        <div className="home-container home-navbar-inner">
-          <button
-            type="button"
-            className="home-mobile-menu-btn"
-            onClick={() => setMobileNavOpen(!mobileNavOpen)}
-            aria-label="Toggle Menu"
-          >
-            {mobileNavOpen ? <FiX /> : <FiMenu />}
-          </button>
-
-          <ul className={`home-nav-links ${mobileNavOpen ? 'open' : ''}`}>
-            <li>
-              <button
-                type="button"
-                className={`home-nav-link ${activeNav === 'home' ? 'active' : ''}`}
-                onClick={() => scrollToSection('home')}
-              >
-                Home
-              </button>
-            </li>
-            <li>
-              <button
-                type="button"
-                className={`home-nav-link ${activeNav === 'objectives' ? 'active' : ''}`}
-                onClick={() => scrollToSection('objectives')}
-              >
-                Objectives
-              </button>
-            </li>
-            <li>
-              <button
-                type="button"
-                className={`home-nav-link ${activeNav === 'scope' ? 'active' : ''}`}
-                onClick={() => scrollToSection('scope')}
-              >
-                Scope
-              </button>
-            </li>
-            <li>
-              <button
-                type="button"
-                className={`home-nav-link ${activeNav === 'contact' ? 'active' : ''}`}
-                onClick={() => scrollToSection('contact')}
-              >
-                Contact
-              </button>
-            </li>
-          </ul>
-        </div>
-      </nav>
+        </nav>
+      </div>
+      <div className="home-header-spacer" style={{ height: `${headerSpacerHeight}px` }} aria-hidden="true" />
 
       {/* 3. HERO CAROUSEL SECTION */}
       <section id="home" className="home-hero">
@@ -300,43 +403,43 @@ const HomePage = ({ onNavigateLogin }) => {
         </div>
       </div>
 
-      {/* 5. WHAT IS BEVEST & WHAT IT CAN DO (Redirect Target for "OUR SERVICES") */}
+      {/* 5. WHAT IS BEVEST & WHAT IT CAN DO (Layman's Terms) */}
       <section id="services" className="home-section" style={{ paddingTop: '1.75rem' }}>
         <div className="home-container home-two-col">
           <div>
             <span className="home-section-eyebrow">What Is BeVest</span>
-            <h2 className="home-section-title">Smart Wearable Safety For High-Risk Sites</h2>
+            <h2 className="home-section-title">A Smart Safety Vest That Looks Out For Workers</h2>
             <p className="home-section-desc">
-              <strong>BeVest</strong> is an industrial IoT smart safety vest engineered for construction and logistics workers. Combining an embedded ESP32 sensor vest, a Site Safety Officer (SSO) mobile app, and a real-time cloud dispatch dashboard, BeVest detects falls, heat stress, abnormal heart rates, and emergency SOS signals the moment they happen.
+              <strong>BeVest</strong> is a smart safety vest built for everyday construction work. It connects a comfortable, sensor-equipped vest with an easy-to-use mobile app for Site Safety Officers and a live monitoring dashboard—automatically spotting falls, unsafe heart rates, high body heat, and urgent calls for help the moment they happen.
             </p>
 
             <div className="home-feature-pills">
               <div className="home-feature-pill">
                 <div className="home-feature-pill-icon"><FiActivity /></div>
                 <div>
-                  <h4>Live Biometrics</h4>
-                  <p>Continuous heart rate and body temperature alerts.</p>
+                  <h4>Health Check</h4>
+                  <p>Continuously watches heart rate and body temperature.</p>
                 </div>
               </div>
               <div className="home-feature-pill">
                 <div className="home-feature-pill-icon"><FiShield /></div>
                 <div>
                   <h4>Fall Detection</h4>
-                  <p>Instant free-fall and impact recognition via IMU.</p>
+                  <p>Automatically spots sudden falls, hard bumps, and stillness.</p>
                 </div>
               </div>
               <div className="home-feature-pill">
                 <div className="home-feature-pill-icon"><FiMapPin /></div>
                 <div>
-                  <h4>Multi-GNSS GPS</h4>
-                  <p>High-accuracy outdoor location pinpointing.</p>
+                  <h4>Location Tracking</h4>
+                  <p>Helps safety officers find workers quickly on the jobsite.</p>
                 </div>
               </div>
               <div className="home-feature-pill">
                 <div className="home-feature-pill-icon"><FiBell /></div>
                 <div>
-                  <h4>SOS & Check-In</h4>
-                  <p>Two-way safety ping and physical siren alerts.</p>
+                  <h4>SOS &amp; Check-In</h4>
+                  <p>Two-way check-in alerts and a built-in help button.</p>
                 </div>
               </div>
             </div>
@@ -346,7 +449,7 @@ const HomePage = ({ onNavigateLogin }) => {
             <span className="home-section-eyebrow">Our Capabilities</span>
             <h2 className="home-section-title">What BeVest Can Do</h2>
             <p className="home-section-desc" style={{ marginBottom: '1.25rem' }}>
-              Every smart vest works autonomously from the field to keep safety teams informed without slowing down construction workflows.
+              Every smart vest works quietly in the background to keep safety teams informed without getting in the way of daily construction work.
             </p>
 
             <div className="home-accordion">
@@ -380,96 +483,71 @@ const HomePage = ({ onNavigateLogin }) => {
       {/* 6. OBJECTIVES SECTION */}
       <section id="objectives" className="home-section home-section-alt">
         <div className="home-container">
-          <div style={{ textAlign: 'center', maxWidth: '680px', margin: '0 auto' }}>
-            <span className="home-section-eyebrow">Purpose & Mission</span>
-            <h2 className="home-section-title">Project Objectives</h2>
+          <div style={{ textAlign: 'center', maxWidth: '720px', margin: '0 auto' }}>
+            <span className="home-section-eyebrow">Purpose &amp; Mission</span>
+            <h2 className="home-section-title">Objectives of the Study</h2>
             <p className="home-section-desc" style={{ marginBottom: 0 }}>
-              Designed to bridge the gap between active jobsite hazards and immediate emergency response for every construction crew.
+              Key research and development goals guiding the design, implementation, and safety features of the BeVest system.
             </p>
           </div>
 
-          <div className="home-cards-grid">
-            <div className="home-card">
-              <div className="home-card-icon"><FiTarget /></div>
-              <h3>Immediate Hazard Detection</h3>
-              <p>
-                Identify falls, sudden impacts, heat exhaustion, and abnormal cardiac activity in real time before minor incidents become critical emergencies.
-              </p>
-            </div>
-
-            <div className="home-card">
-              <div className="home-card-icon"><FiBell /></div>
-              <h3>Rapid Two-Way Response</h3>
-              <p>
-                Enable Site Safety Officers to verify worker status remotely with an audible vest check-in and receive instant 3-second physical SOS triggers.
-              </p>
-            </div>
-
-            <div className="home-card">
-              <div className="home-card-icon"><FiMapPin /></div>
-              <h3>Accurate Site Localization</h3>
-              <p>
-                Transmit Multi-GNSS coordinates directly to mobile and web dashboards so rescue personnel can locate an injured worker without delay.
-              </p>
-            </div>
-
-            <div className="home-card">
-              <div className="home-card-icon"><FiCheckCircle /></div>
-              <h3>Centralized Safety Records</h3>
-              <p>
-                Maintain automated 1-minute vital history logs, incident timelines, and downloadable monthly safety compliance reports for site leadership.
-              </p>
-            </div>
+          <div className="home-cards-grid home-objectives-grid">
+            {OBJECTIVES.map((obj) => {
+              const IconComp = obj.icon;
+              return (
+                <div key={obj.num} className="home-card">
+                  <div className="home-card-top">
+                    <div className="home-card-icon"><IconComp /></div>
+                    <span className="home-card-step">{obj.num}</span>
+                  </div>
+                  <h3>{obj.title}</h3>
+                  <p>{obj.text}</p>
+                </div>
+              );
+            })}
           </div>
         </div>
       </section>
 
-      {/* 7. SCOPE SECTION */}
+      {/* 7. SCOPE & LIMITATION SECTION */}
       <section id="scope" className="home-section">
         <div className="home-container">
-          <div style={{ textAlign: 'center', maxWidth: '700px', margin: '0 auto' }}>
-            <span className="home-section-eyebrow">System Architecture</span>
-            <h2 className="home-section-title">System Scope</h2>
+          <div style={{ textAlign: 'center', maxWidth: '720px', margin: '0 auto' }}>
+            <span className="home-section-eyebrow">Study Boundaries</span>
+            <h2 className="home-section-title">Scope of the Study</h2>
             <p className="home-section-desc" style={{ marginBottom: 0 }}>
-              An end-to-end connected safety platform uniting field wearables, mobile command, and organizational oversight.
+              Defines the intended users, wearable monitoring capabilities, and safety features covered by BeVest.
             </p>
           </div>
 
-          <div className="home-cards-grid">
-            <div className="home-card">
-              <div className="home-card-icon"><FiCpu /></div>
-              <h3>Smart IoT Safety Vest</h3>
-              <p>Wearable ESP32 hardware engineered for demanding construction environments.</p>
-              <ul className="home-scope-list">
-                <li><FiCheckCircle /> ESP32 BLE Wi-Fi provisioning & 2.4 GHz telemetry</li>
-                <li><FiCheckCircle /> MPU6050 IMU, MAX30102 pulse & DS18B20 temperature</li>
-                <li><FiCheckCircle /> u-blox NEO-M8N Multi-GNSS receiver</li>
-                <li><FiCheckCircle /> Physical D15 SOS button & D25 emergency siren</li>
-              </ul>
+          <div className="home-cards-grid home-scope-grid">
+            {SCOPE_ITEMS.map((item, idx) => {
+              const IconComp = item.icon;
+              return (
+                <div key={idx} className="home-card">
+                  <div className="home-card-icon"><IconComp /></div>
+                  <h3>{item.title}</h3>
+                  <p>{item.text}</p>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="home-limitations-panel">
+            <div className="home-limitations-header">
+              <span className="home-section-eyebrow">Operational Constraints</span>
+              <h3 className="home-limitations-title">Limitation of the Study</h3>
             </div>
 
-            <div className="home-card">
-              <div className="home-card-icon"><FiSmartphone /></div>
-              <h3>SSO Android Mobile App</h3>
-              <p>Field command tool for Site Safety Officers overseeing active crews.</p>
-              <ul className="home-scope-list">
-                <li><FiCheckCircle /> QR & Bluetooth vest pairing and worker assignment</li>
-                <li><FiCheckCircle /> Real-time vitals, battery & Wi-Fi signal monitoring</li>
-                <li><FiCheckCircle /> Live OpenStreetMap worker location tracking</li>
-                <li><FiCheckCircle /> Full-screen fall/vital alarms & incident resolution</li>
-              </ul>
-            </div>
-
-            <div className="home-card">
-              <div className="home-card-icon"><FiMonitor /></div>
-              <h3>Web Admin & Contractor Portal</h3>
-              <p>Central management console for contractors and safety administrators.</p>
-              <ul className="home-scope-list">
-                <li><FiCheckCircle /> Construction company isolation & contractor/SSO provisioning</li>
-                <li><FiCheckCircle /> Vest inventory & site project monitoring</li>
-                <li><FiCheckCircle /> Live safety telemetry & historical charts</li>
-                <li><FiCheckCircle /> Monthly safety reports & subscription management</li>
-              </ul>
+            <div className="home-limitations-grid">
+              {LIMITATIONS.map((limitation, idx) => (
+                <div key={idx} className="home-limitation-item">
+                  <div className="home-limitation-badge">
+                    <FiAlertTriangle />
+                  </div>
+                  <p>{limitation}</p>
+                </div>
+              ))}
             </div>
           </div>
         </div>

@@ -12,8 +12,13 @@
   background-color: #ffffff;
   color: #1e293b;
   font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-  overflow-x: hidden;
+  overflow-x: clip;
   scroll-behavior: smooth;
+}
+
+.home-hero,
+.home-section {
+  scroll-margin-top: 96px;
 }
 
 .home-container {
@@ -23,11 +28,36 @@
   padding: 0 1.5rem;
 }
 
+/* ── Fixed Header & Navbar Shell (Minimized When Scrolled) ── */
+.home-header-shell {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 1000;
+  width: 100%;
+  background-color: #ffffff;
+  transition: box-shadow 0.25s ease;
+}
+
+.home-header-shell.scrolled {
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+}
+
+.home-header-spacer {
+  width: 100%;
+}
+
 /* ── 1. Top Utility Header Bar (White) ── */
 .home-topbar {
   background-color: #ffffff;
   border-bottom: 1px solid #e2e8f0;
   padding: 0.9rem 0;
+  transition: padding 0.25s ease, background-color 0.25s ease;
+}
+
+.home-header-shell.scrolled .home-topbar {
+  padding: 0.42rem 0;
 }
 
 .home-topbar-inner {
@@ -50,6 +80,11 @@
   height: 48px;
   width: auto;
   object-fit: contain;
+  transition: height 0.25s ease;
+}
+
+.home-header-shell.scrolled .home-brand-logo {
+  height: 32px;
 }
 
 .home-brand-text {
@@ -63,6 +98,11 @@
   color: #0f172a;
   letter-spacing: -0.02em;
   line-height: 1.05;
+  transition: font-size 0.25s ease;
+}
+
+.home-header-shell.scrolled .home-brand-name {
+  font-size: 1.2rem;
 }
 
 .home-brand-name span {
@@ -76,6 +116,15 @@
   color: #64748b;
   text-transform: uppercase;
   margin-top: 2px;
+  max-height: 20px;
+  overflow: hidden;
+  transition: max-height 0.2s ease, opacity 0.2s ease, margin-top 0.2s ease;
+}
+
+.home-header-shell.scrolled .home-brand-tagline {
+  max-height: 0;
+  opacity: 0;
+  margin-top: 0;
 }
 
 .home-topbar-right {
@@ -83,12 +132,22 @@
   align-items: center;
   gap: 2rem;
   flex-wrap: wrap;
+  transition: gap 0.25s ease;
+}
+
+.home-header-shell.scrolled .home-topbar-right {
+  gap: 1.25rem;
 }
 
 .home-info-list {
   display: flex;
   align-items: center;
   gap: 2rem;
+  transition: gap 0.25s ease;
+}
+
+.home-header-shell.scrolled .home-info-list {
+  gap: 1.25rem;
 }
 
 .home-info-item {
@@ -96,6 +155,11 @@
   flex-direction: column;
   padding-right: 2rem;
   border-right: 1px solid #e2e8f0;
+  transition: padding-right 0.25s ease;
+}
+
+.home-header-shell.scrolled .home-info-item {
+  padding-right: 1.25rem;
 }
 
 .home-info-item:last-child {
@@ -108,6 +172,15 @@
   font-weight: 500;
   color: #64748b;
   margin-bottom: 2px;
+  max-height: 18px;
+  overflow: hidden;
+  transition: max-height 0.2s ease, opacity 0.2s ease, margin-bottom 0.2s ease;
+}
+
+.home-header-shell.scrolled .home-info-label {
+  max-height: 0;
+  opacity: 0;
+  margin-bottom: 0;
 }
 
 .home-info-value {
@@ -115,7 +188,11 @@
   font-weight: 700;
   color: #0f172a;
   text-decoration: none;
-  transition: color 0.15s ease;
+  transition: color 0.15s ease, font-size 0.25s ease;
+}
+
+.home-header-shell.scrolled .home-info-value {
+  font-size: 0.82rem;
 }
 
 .home-info-value:hover {
@@ -136,8 +213,13 @@
   letter-spacing: 0.04em;
   text-transform: uppercase;
   cursor: pointer;
-  transition: background-color 0.2s ease, transform 0.15s ease, box-shadow 0.2s ease;
+  transition: background-color 0.2s ease, transform 0.15s ease, box-shadow 0.2s ease, padding 0.25s ease, font-size 0.25s ease;
   box-shadow: 0 4px 12px rgba(249, 115, 22, 0.28);
+}
+
+.home-header-shell.scrolled .home-login-btn {
+  padding: 0.45rem 1.05rem;
+  font-size: 0.76rem;
 }
 
 .home-login-btn:hover {
@@ -148,8 +230,7 @@
 /* ── 2. Dark Navigation Bar ── */
 .home-navbar {
   background-color: #1e293b;
-  position: sticky;
-  top: 0;
+  position: relative;
   z-index: 100;
   box-shadow: 0 4px 16px rgba(15, 23, 42, 0.15);
 }
@@ -159,6 +240,11 @@
   align-items: center;
   justify-content: space-between;
   min-height: 54px;
+  transition: min-height 0.25s ease;
+}
+
+.home-header-shell.scrolled .home-navbar-inner {
+  min-height: 38px;
 }
 
 .home-nav-links {
@@ -182,8 +268,13 @@
   text-transform: uppercase;
   padding: 1rem 1.15rem;
   cursor: pointer;
-  transition: color 0.18s ease, background-color 0.18s ease;
+  transition: color 0.18s ease, background-color 0.18s ease, padding 0.25s ease, font-size 0.25s ease;
   border-bottom: 3px solid transparent;
+}
+
+.home-header-shell.scrolled .home-nav-link {
+  padding: 0.52rem 1rem;
+  font-size: 0.76rem;
 }
 
 .home-nav-link:hover,
@@ -195,12 +286,27 @@
 .home-mobile-menu-btn {
   display: none;
   background: transparent;
-  border: 1px solid rgba(255, 255, 255, 0.2);
+  border: 1px solid rgba(255, 255, 255, 0.22);
   color: #ffffff;
   border-radius: 6px;
-  padding: 0.45rem 0.65rem;
-  font-size: 1.25rem;
+  padding: 0.42rem 0.7rem;
+  font-size: 1.15rem;
   cursor: pointer;
+  align-items: center;
+  gap: 0.45rem;
+  transition: padding 0.25s ease;
+}
+
+.home-header-shell.scrolled .home-mobile-menu-btn {
+  padding: 0.26rem 0.58rem;
+  font-size: 1.02rem;
+}
+
+.home-mobile-menu-label {
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
 }
 
 /* ── 3. Hero Carousel Section ── */
@@ -542,6 +648,100 @@
   margin-top: 2rem;
 }
 
+.home-objectives-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.home-scope-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.home-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 1rem;
+}
+
+.home-card-top .home-card-icon {
+  margin-bottom: 0;
+}
+
+.home-card-step {
+  font-size: 0.78rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #ea580c;
+  background: #fff7ed;
+  border: 1px solid #fed7aa;
+  padding: 0.22rem 0.65rem;
+  border-radius: 999px;
+}
+
+/* Limitations Panel */
+.home-limitations-panel {
+  margin-top: 3rem;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 12px;
+  padding: 2rem;
+}
+
+.home-limitations-header {
+  text-align: center;
+  margin-bottom: 1.5rem;
+}
+
+.home-limitations-title {
+  font-size: clamp(1.35rem, 2.2vw, 1.75rem);
+  font-weight: 800;
+  color: #0f172a;
+  text-transform: uppercase;
+  letter-spacing: -0.01em;
+  margin: 0;
+}
+
+.home-limitations-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.home-limitation-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.85rem;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-left: 4px solid #f59e0b;
+  border-radius: 8px;
+  padding: 1rem 1.15rem;
+}
+
+.home-limitation-item:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
+}
+
+.home-limitation-badge {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: #fef3c7;
+  color: #d97706;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.05rem;
+  flex-shrink: 0;
+}
+
+.home-limitation-item p {
+  margin: 0.15rem 0 0;
+  font-size: 0.9rem;
+  line-height: 1.55;
+  color: #334155;
+}
+
 .home-card {
   background: #ffffff;
   border: 1px solid #e2e8f0;
@@ -709,11 +909,24 @@
   .home-info-item {
     padding-right: 1.25rem;
   }
+
+  .home-scope-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 768px) {
+  .home-hero,
+  .home-section {
+    scroll-margin-top: 86px;
+  }
+
   .home-topbar {
     padding: 0.65rem 0;
+  }
+
+  .home-header-shell.scrolled .home-topbar {
+    padding: 0.35rem 0;
   }
 
   .home-topbar-inner {
@@ -732,8 +945,20 @@
     height: 40px;
   }
 
+  .home-header-shell.scrolled .home-brand-logo {
+    height: 28px;
+  }
+
   .home-brand-text {
     display: none;
+  }
+
+  .home-header-shell.scrolled .home-brand-text {
+    display: flex;
+  }
+
+  .home-header-shell.scrolled .home-brand-name {
+    font-size: 1.05rem;
   }
 
   .home-topbar-right {
@@ -749,6 +974,10 @@
     justify-content: flex-end;
     gap: 0.25rem 0.9rem;
     min-width: 0;
+  }
+
+  .home-header-shell.scrolled .home-info-list {
+    display: none;
   }
 
   .home-info-item {
@@ -782,6 +1011,13 @@
     flex-shrink: 0;
   }
 
+  .home-header-shell.scrolled .home-login-btn {
+    padding: 0;
+    width: 34px;
+    height: 34px;
+    font-size: 1rem;
+  }
+
   .home-mobile-menu-btn {
     display: inline-flex;
     align-items: center;
@@ -798,16 +1034,46 @@
 
   .home-nav-links.open {
     display: flex;
+    position: absolute;
+    top: 100%;
+    left: 0;
+    right: 0;
+    background-color: #1e293b;
+    padding: 0.35rem 1.5rem 0.75rem;
+    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.28);
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    max-height: calc(100vh - 96px);
+    overflow-y: auto;
+  }
+
+  .home-objectives-grid,
+  .home-limitations-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .home-limitations-panel {
+    padding: 1.35rem 1rem;
   }
 
   .home-navbar-inner {
     flex-wrap: wrap;
     padding-top: 0.4rem;
     padding-bottom: 0.4rem;
+    min-height: 46px;
   }
 
-  .home-nav-link {
+  .home-header-shell.scrolled .home-navbar-inner {
+    padding-top: 0.22rem;
+    padding-bottom: 0.22rem;
+    min-height: 36px;
+  }
+
+  .home-nav-link,
+  .home-header-shell.scrolled .home-nav-link {
+    width: 100%;
+    justify-content: flex-start;
     padding: 0.75rem 0.5rem;
+    font-size: 0.82rem;
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   }
 

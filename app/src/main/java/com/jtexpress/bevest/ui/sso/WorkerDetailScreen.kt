@@ -913,7 +913,11 @@ private fun LocationCard(
     ) {
         Column {
             if (lat != null && lng != null) {
-                val pin = remember(lat, lng, workerName, status, stale) {
+                val locSource = reading.locationSource?.uppercase()
+                val isWifiLoc = locSource == "WIFI"
+                val isNetworkLoc = locSource == "NETWORK"
+                val accMeters = reading.locationAccuracyM?.toInt()
+                val pin = remember(lat, lng, workerName, status, stale, locSource, accMeters) {
                     OsmPin(
                         id = reading.workerId.ifBlank { workerName },
                         latitude = lat,
@@ -921,6 +925,11 @@ private fun LocationCard(
                         title = workerName,
                         snippet = buildString {
                             append(status.label())
+                            if (isWifiLoc) {
+                                append(if (accMeters != null) " · Wi-Fi approx. (±${accMeters}m)" else " · Wi-Fi approx.")
+                            } else if (isNetworkLoc) {
+                                append(" · Network approx.")
+                            }
                             if (stale) append(" · Last known position")
                         },
                         status = status,
@@ -952,7 +961,11 @@ private fun LocationCard(
                             horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
                         ) {
                             Text(
-                                "GPS COORDINATES",
+                                when {
+                                    isWifiLoc -> if (accMeters != null) "WI-FI APPROX. (±${accMeters}M)" else "WI-FI APPROX."
+                                    isNetworkLoc -> "NETWORK APPROX."
+                                    else -> "GPS COORDINATES"
+                                },
                                 style = EyebrowStyle,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

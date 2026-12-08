@@ -239,6 +239,18 @@ bool               gpsFixed            = false;
 float              gpsHDOP             = 99.9f;
 unsigned long      gpsLastFixMs        = 0;
 
+// Free Wi-Fi Geolocation Fallback (beaconDB — no API key / no billing required)
+double             wifiLat              = 0.0;
+double             wifiLng              = 0.0;
+float              wifiAccuracyM        = 9999.0f;
+bool               wifiLocValid         = false;
+unsigned long      wifiLocLastUpdateMs  = 0;
+bool               wifiScanRunning      = false;
+unsigned long      lastWifiGeoAttemptMs = 0;
+#define GPS_STALE_TIMEOUT_MS      15000UL  // Fall back to Wi-Fi geo if no fresh GPS fix for 15s
+#define WIFI_GEO_INTERVAL_MS      45000UL  // Poll beaconDB at most every 45s when GPS is unavailable
+#define WIFI_GEO_MAX_ACCURACY_M   500.0f   // Ignore coarse (>500m) beaconDB guesses
+
 bool               fallDetected        = false;
 bool               fallCooldownActive  = false;
 unsigned long      fallTimestamp       = 0;
@@ -313,6 +325,7 @@ void pushVestLiveToFirebase();
 void pushVitalLogToFirebase();
 void checkRemoteSafetyResponse();
 void checkRemoteFallThresholds();
+void updateWifiGeolocationFallback();
 void checkRemoteWifiCommand();
 void syncOnlinePresenceToFirestore(bool isOnline = true);
 void firebaseCloudTask(void* pvParameters);
@@ -749,7 +762,7 @@ void loop() {
       if (gps.hdop.isValid()) {
         gpsHDOP = (float)gps.hdop.hdop();
       }
-      if (gps.location.isValid() &&
+      if (gps.location.isValid() && gps.location.isUpdated() && gps.location.age() < 5000 &&
           (fabs(gps.location.lat()) > 0.0001 || fabs(gps.location.lng()) > 0.0001)) {
         gpsLat       = gps.location.lat();
         gpsLng       = gps.location.lng();
@@ -757,6 +770,11 @@ void loop() {
         gpsLastFixMs = millis();
       }
     }
+  }
+
+  // Mark GPS stale if no fresh satellite fix has arrived for > 15s (enables Wi-Fi fallback)
+  if (gpsFixed && (millis() - gpsLastFixMs > GPS_STALE_TIMEOUT_MS)) {
+    gpsFixed = false;
   }
 
   // 2. Read Physical Sensors
@@ -1169,8 +1187,117 @@ void firebaseCloudTask(void* pvParameters) {
       checkRemoteFallThresholds();
     }
 
+    // 11. Free Wi-Fi Geolocation Fallback via beaconDB when GNSS has no satellite fix
+    updateWifiGeolocationFallback();
+
     vTaskDelay(pdMS_TO_TICKS(50));
   }
+}
+
+void updateWifiGeolocationFallback() {
+  if (gpsFixed) {
+    if (wifiScanRunning) {
+      WiFi.scanDelete();
+      wifiScanRunning = false;
+    }
+    return;
+  }
+  if (WiFi.status() != WL_CONNECTED || inProvisioningMode) return;
+
+  unsigned long now = millis();
+  if (!wifiScanRunning) {
+    if (lastWifiGeoAttemptMs == 0 || (now - lastWifiGeoAttemptMs >= WIFI_GEO_INTERVAL_MS)) {
+      lastWifiGeoAttemptMs = now;
+      int rc = WiFi.scanNetworks(true, true);
+      if (rc == WIFI_SCAN_RUNNING) {
+        wifiScanRunning = true;
+        Serial.println("[WIFI-GEO] 📶 Starting async Wi-Fi scan for beaconDB geolocation...");
+      } else {
+        Serial.printf("[WIFI-GEO] Async Wi-Fi scan could not start (rc=%d)\n", rc);
+      }
+    }
+    return;
+  }
+
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) return;
+  wifiScanRunning = false;
+
+  if (n < 2) {
+    Serial.printf("[WIFI-GEO] Only %d Wi-Fi AP(s) visible (beaconDB needs >= 2)\n", n < 0 ? 0 : n);
+    WiFi.scanDelete();
+    return;
+  }
+
+  // Pick up to 6 strongest nearby Wi-Fi APs (BSSID + RSSI)
+  const int MAX_APS = 6;
+  int pickedIdx[MAX_APS];
+  int pickedCount = 0;
+  for (int k = 0; k < MAX_APS && k < n; k++) {
+    int best = -1;
+    int bestRssi = -999;
+    for (int i = 0; i < n; i++) {
+      bool used = false;
+      for (int j = 0; j < pickedCount; j++) {
+        if (pickedIdx[j] == i) { used = true; break; }
+      }
+      if (used) continue;
+      int rssi = WiFi.RSSI(i);
+      if (rssi > bestRssi) {
+        bestRssi = rssi;
+        best = i;
+      }
+    }
+    if (best >= 0) pickedIdx[pickedCount++] = best;
+  }
+
+  String payload = "{\"wifiAccessPoints\":[";
+  for (int i = 0; i < pickedCount; i++) {
+    if (i > 0) payload += ",";
+    payload += "{\"macAddress\":\"";
+    payload += WiFi.BSSIDstr(pickedIdx[i]);
+    payload += "\",\"signalStrength\":";
+    payload += String(WiFi.RSSI(pickedIdx[i]));
+    payload += "}";
+  }
+  payload += "]}";
+  WiFi.scanDelete();
+
+  WiFiClientSecure geoClient;
+  geoClient.setInsecure();
+  HTTPClient geoHttp;
+  geoHttp.setTimeout(5000);
+  if (!geoHttp.begin(geoClient, "https://api.beacondb.net/v1/geolocate")) {
+    return;
+  }
+  geoHttp.addHeader("Content-Type", "application/json");
+  geoHttp.addHeader("User-Agent", "BeVest-ESP32-SafetyVest/1.0");
+  int code = geoHttp.POST(payload);
+  if (code == 200) {
+    String body = geoHttp.getString();
+    FirebaseJson resp;
+    resp.setJsonData(body);
+    FirebaseJsonData dLat, dLng, dAcc;
+    if (resp.get(dLat, "location/lat") && resp.get(dLng, "location/lng")) {
+      double lat = dLat.doubleValue;
+      double lng = dLng.doubleValue;
+      float acc = resp.get(dAcc, "accuracy") ? dAcc.floatValue : 100.0f;
+      if ((fabs(lat) > 0.0001 || fabs(lng) > 0.0001) && acc > 0.0f && acc <= WIFI_GEO_MAX_ACCURACY_M) {
+        wifiLat = lat;
+        wifiLng = lng;
+        wifiAccuracyM = acc;
+        wifiLocValid = true;
+        wifiLocLastUpdateMs = now;
+        Serial.printf("[WIFI-GEO] 📍 beaconDB fix: Lat=%.6f Lng=%.6f (±%.0fm | %d APs)\n",
+                      wifiLat, wifiLng, wifiAccuracyM, pickedCount);
+      } else {
+        Serial.printf("[WIFI-GEO] Ignored coarse beaconDB fix (±%.0fm > %.0fm)\n", acc, WIFI_GEO_MAX_ACCURACY_M);
+      }
+    }
+  } else {
+    Serial.printf("[WIFI-GEO] No beaconDB match (HTTP %d | %d APs) — waiting for GNSS fix\n", code, pickedCount);
+  }
+  geoHttp.end();
 }
 
 void checkRemoteFallThresholds() {
@@ -1284,6 +1411,15 @@ void pushReadingToFirebase(bool isFallEvent) {
     json.set("longitude", gpsLng);
     json.set("gpsSats",   gpsSats);
     json.set("gpsHDOP",   (double)gpsHDOP);
+    json.set("locationSource", "GPS");
+  } else if (wifiLocValid) {
+    json.set("latitude",  wifiLat);
+    json.set("longitude", wifiLng);
+    json.set("gpsSats",   0);
+    json.set("locationSource", "WIFI");
+    json.set("locationAccuracyM", (double)wifiAccuracyM);
+  } else {
+    json.set("locationSource", "NONE");
   }
 
   int wifiRssi = WiFi.RSSI();
@@ -1310,6 +1446,9 @@ void pushReadingToFirebase(bool isFallEvent) {
     if (gpsFixed) {
       Serial.printf("[PUSH] HR:%d | Temp:%.1f°C | %s | Fall:%d | 🛰️ GNSS: Lat=%.6f Lng=%.6f Sats=%d\n",
                     heartBPM, bodyTempC, sendMotion.c_str(), sendFall, gpsLat, gpsLng, gpsSats);
+    } else if (wifiLocValid) {
+      Serial.printf("[PUSH] HR:%d | Temp:%.1f°C | %s | Fall:%d | 📶 Wi-Fi Geo: Lat=%.6f Lng=%.6f (±%.0fm)\n",
+                    heartBPM, bodyTempC, sendMotion.c_str(), sendFall, wifiLat, wifiLng, wifiAccuracyM);
     } else {
       Serial.printf("[PUSH] HR:%d | Temp:%.1f°C | %s | Fall:%d | 📡 Searching GNSS satellites...\n",
                     heartBPM, bodyTempC, sendMotion.c_str(), sendFall);
@@ -1344,6 +1483,15 @@ void pushVestLiveToFirebase() {
     json.set("longitude", gpsLng);
     json.set("gpsSats",   gpsSats);
     json.set("gpsHDOP",   (double)gpsHDOP);
+    json.set("locationSource", "GPS");
+  } else if (wifiLocValid) {
+    json.set("latitude",  wifiLat);
+    json.set("longitude", wifiLng);
+    json.set("gpsSats",   0);
+    json.set("locationSource", "WIFI");
+    json.set("locationAccuracyM", (double)wifiAccuracyM);
+  } else {
+    json.set("locationSource", "NONE");
   }
   json.set("lastSeen", (double)getEpochMillis());
   json.set("lastSeenServer/.sv", "timestamp");
@@ -1499,7 +1647,9 @@ void readMPU6050() {
   }
 
   sensors_event_t a, g, temp;
-  mpu.getEvent(&a, &g, &temp);
+  if (!mpu.getEvent(&a, &g, &temp)) {
+    return;
+  }
 
   float ax  = a.acceleration.x / 9.80665f;
   float ay  = a.acceleration.y / 9.80665f;
@@ -1520,9 +1670,11 @@ void readMPU6050() {
     return;
   }
 
-  // Self-heal I2C bus if jumper wires bounce during sudden movement
+  // Self-heal I2C bus if header/wires bounce during shock, and reject impossible readings.
+  // In ±8g range, max physically possible 3-axis vector magnitude is sqrt(8^2*3) = 13.86g;
+  // anything higher (e.g. 16.21g) is a corrupted I2C read glitch.
   static int invalidReadCount = 0;
-  if (isnan(mag) || mag < 0.05f) {
+  if (isnan(mag) || mag < 0.05f || mag > 13.85f) {
     invalidReadCount++;
     if (invalidReadCount >= 10) {
       invalidReadCount = 0;
@@ -1532,39 +1684,124 @@ void readMPU6050() {
         mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
         mpu.setGyroRange(MPU6050_RANGE_500_DEG);
         mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+        Wire.setClock(100000);
       }
     }
     return;
   }
   invalidReadCount = 0;
 
-  static unsigned long freefallStartTime = 0;
-  static bool freefallDetected = false;
+  // Rolling baseline gravity vector (orientation-independent upright reference).
+  // Updated smoothly only during calm motion when no fall impact is being verified.
+  static bool  baselineReady      = false;
+  static float baseAx = 0.0f, baseAy = 0.0f, baseAz = 1.0f;
 
-  // Stage 1: Free-fall / sudden drop (< fallFreefallG, default 0.65g)
-  if (mag < fallFreefallG) {
-    freefallDetected = true;
-    freefallStartTime = now;
+  // Multi-stage fall detection state (prevents false alarms from flicking/tapping the enclosure)
+  static int           freefallStreak     = 0;
+  static bool          freefallConfirmed  = false;
+  static unsigned long freefallStartTime  = 0;
+  static int           severeImpactStreak = 0;
+
+  static bool          impactPending      = false;
+  static unsigned long impactTime         = 0;
+  static float         peakImpactG        = 0.0f;
+  static bool          impactHadFreefall  = false;
+  static float         preAx = 0.0f, preAy = 0.0f, preAz = 1.0f;
+  static float         maxTiltSeenDeg     = 0.0f;
+
+  if (!impactPending && mag >= 0.80f && mag <= 1.25f) {
+    if (!baselineReady) {
+      baseAx = ax; baseAy = ay; baseAz = az;
+      baselineReady = true;
+    } else {
+      baseAx = baseAx * 0.92f + ax * 0.08f;
+      baseAy = baseAy * 0.92f + ay * 0.08f;
+      baseAz = baseAz * 0.92f + az * 0.08f;
+    }
   }
 
-  // Stage 2: Impact (> fallImpactG within 1.2s of free-fall, or severe impact > fallSevereImpactG)
-  bool impactAfterFreefall = freefallDetected && (now - freefallStartTime <= 1200) && (mag > fallImpactG);
-  bool severeDirectImpact  = (mag > fallSevereImpactG);
+  // Stage 3: Post-impact orientation/tilt verification (0.45s - 1.25s after impact)
+  // A flick or knock on the case does not change the vest's resting orientation; a real fall does (>= 45°).
+  if (impactPending) {
+    if (mag > peakImpactG) peakImpactG = mag;
 
-  if (freefallDetected && (now - freefallStartTime > 1200)) {
-    freefallDetected = false;
-  }
+    unsigned long elapsed = now - impactTime;
+    if (elapsed >= 450 && mag >= 0.75f && mag <= 1.30f) {
+      float preMag = sqrtf(preAx * preAx + preAy * preAy + preAz * preAz);
+      float tiltDeg = 0.0f;
+      if (preMag > 0.2f && mag > 0.2f) {
+        float cosTheta = (preAx * ax + preAy * ay + preAz * az) / (preMag * mag);
+        if (cosTheta > 1.0f) cosTheta = 1.0f;
+        if (cosTheta < -1.0f) cosTheta = -1.0f;
+        tiltDeg = acosf(cosTheta) * 57.2957795f;
+      }
+      if (tiltDeg > maxTiltSeenDeg) maxTiltSeenDeg = tiltDeg;
 
-  if (impactAfterFreefall || severeDirectImpact) {
-    fallDetected = true;
-    fallCooldownActive = true;
-    fallTimestamp = now;
-    freefallDetected = false;
-    motionState = "FALL_DETECTED";
-    Serial.printf("\n[MPU6050] ⚠️ REAL FALL DETECTED! (Impact: %.2fg)\n", mag);
-    startEmergencyAlarm(FALL_COOLDOWN_MS);
-    pendingFallPush = true;
-    return;
+      float requiredTilt = impactHadFreefall ? 35.0f : 45.0f;
+      if (tiltDeg >= requiredTilt) {
+        fallDetected = true;
+        fallCooldownActive = true;
+        fallTimestamp = now;
+        impactPending = false;
+        freefallConfirmed = false;
+        freefallStreak = 0;
+        severeImpactStreak = 0;
+        motionState = "FALL_DETECTED";
+        Serial.printf("\n[MPU6050] ⚠️ REAL FALL DETECTED! (Impact: %.2fg | Tilt: %.1f°)\n",
+                      peakImpactG, tiltDeg);
+        startEmergencyAlarm(FALL_COOLDOWN_MS);
+        pendingFallPush = true;
+        return;
+      }
+    }
+
+    if (elapsed > 1250) {
+      Serial.printf("[MPU6050] Shock ignored (Peak: %.2fg | Max tilt: %.1f° — no fall posture change)\n",
+                    peakImpactG, maxTiltSeenDeg);
+      impactPending = false;
+      freefallConfirmed = false;
+      freefallStreak = 0;
+      severeImpactStreak = 0;
+    }
+  } else {
+    // Stage 1: Free-fall / sudden drop (< fallFreefallG for at least 2 consecutive samples = 40ms)
+    if (mag < fallFreefallG) {
+      freefallStreak++;
+      if (freefallStreak >= 2) {
+        freefallConfirmed = true;
+        freefallStartTime = now;
+      }
+    } else {
+      freefallStreak = 0;
+    }
+
+    if (freefallConfirmed && (now - freefallStartTime > 1200)) {
+      freefallConfirmed = false;
+    }
+
+    // Stage 2: Impact (> fallImpactG after free-fall, OR sustained severe impact > fallSevereImpactG for >= 2 samples)
+    bool impactAfterFreefall = freefallConfirmed && (now - freefallStartTime <= 1200) && (mag > fallImpactG);
+
+    if (mag > fallSevereImpactG) {
+      severeImpactStreak++;
+    } else {
+      severeImpactStreak = 0;
+    }
+    bool sustainedSevereImpact = (severeImpactStreak >= 2);
+
+    if (impactAfterFreefall || sustainedSevereImpact) {
+      impactPending = true;
+      impactTime = now;
+      peakImpactG = mag;
+      impactHadFreefall = impactAfterFreefall;
+      preAx = baselineReady ? baseAx : ax;
+      preAy = baselineReady ? baseAy : ay;
+      preAz = baselineReady ? baseAz : az;
+      maxTiltSeenDeg = 0.0f;
+      freefallConfirmed = false;
+      freefallStreak = 0;
+      severeImpactStreak = 0;
+    }
   }
 
   // Hold MOVING state for 3.5 seconds after any movement (> 0.15g delta from 1.0g)

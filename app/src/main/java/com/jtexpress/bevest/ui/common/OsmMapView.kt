@@ -26,10 +26,7 @@ import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -50,6 +47,8 @@ import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.infowindow.InfoWindow
+import java.io.File
 
 data class OsmPin(
     val id: String,
@@ -97,6 +96,29 @@ fun openExternalMap(
     label: String = "Worker Location",
 ) = openInGoogleMaps(context, latitude, longitude, label)
 
+private class OsmMapHolder(
+    var mapView: MapView? = null,
+    var hasCentered: Boolean = false,
+)
+
+private fun ensureOsmConfigured(context: Context) {
+    runCatching {
+        val appCtx = context.applicationContext
+        val osmDir = File(appCtx.cacheDir, "osmdroid").apply { mkdirs() }
+        val tileDir = File(osmDir, "tiles").apply { mkdirs() }
+        val cfg = Configuration.getInstance()
+        if (cfg.userAgentValue.isNullOrBlank()) {
+            cfg.load(appCtx, appCtx.getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
+            cfg.userAgentValue = appCtx.packageName.ifBlank { "com.jtexpress.bevest" }
+        }
+        cfg.osmdroidBasePath = osmDir
+        cfg.osmdroidTileCache = tileDir
+    }
+}
+
+private fun isValidCoordinate(lat: Double, lng: Double): Boolean =
+    lat.isFinite() && lng.isFinite() && lat in -85.05..85.05 && lng in -180.0..180.0
+
 /**
  * Free, zero-API-key interactive OpenStreetMap view powered by OSMDroid.
  * Supports single-worker live tracking (`WorkerDetailScreen`) and multi-worker site maps (`LiveMapScreen`).
@@ -114,14 +136,17 @@ fun OsmMapView(
     val lifecycleOwner = LocalLifecycleOwner.current
     val palette = LocalStatusPalette.current
 
-    // Configure OSMDroid user-agent once so OpenStreetMap tile servers allow requests
+    // Configure OSMDroid paths + user-agent once so Android 10+ scoped storage & OSM tile servers work reliably
     remember(context) {
-        Configuration.getInstance().userAgentValue = context.packageName.ifBlank { "com.jtexpress.bevest" }
+        ensureOsmConfigured(context)
         true
     }
 
-    var mapViewRef by remember { mutableStateOf<MapView?>(null) }
-    var hasInitialCentered by remember { mutableStateOf(false) }
+    val validPins = remember(pins) {
+        pins.filter { isValidCoordinate(it.latitude, it.longitude) }
+    }
+
+    val mapHolder = remember { OsmMapHolder() }
 
     // Pre-build status marker drawables for crisp rendering
     val markerIcons = remember(context, palette) {
@@ -134,35 +159,42 @@ fun OsmMapView(
         )
     }
 
-    val primaryPoint = remember(pins) {
-        pins.firstOrNull()?.let { GeoPoint(it.latitude, it.longitude) }
+    val primaryPoint = remember(validPins) {
+        validPins.firstOrNull()?.let { GeoPoint(it.latitude, it.longitude) }
     }
 
-    // Smoothly animate camera when single pin coordinates update live
-    LaunchedEffect(primaryPoint?.latitude, primaryPoint?.longitude, pins.size) {
-        val map = mapViewRef ?: return@LaunchedEffect
+    // Smoothly animate camera when single pin coordinates update live (posted to UI loop so layout is ready)
+    LaunchedEffect(primaryPoint?.latitude, primaryPoint?.longitude, validPins.size) {
+        val map = mapHolder.mapView ?: return@LaunchedEffect
         val first = primaryPoint ?: return@LaunchedEffect
-        if (!hasInitialCentered) {
-            hasInitialCentered = true
-            map.controller.setZoom(initialZoom)
-            map.controller.setCenter(first)
-        } else if (followSinglePin && pins.size == 1) {
-            map.controller.animateTo(first)
+        map.post {
+            runCatching {
+                if (!mapHolder.hasCentered) {
+                    mapHolder.hasCentered = true
+                    map.controller.setZoom(initialZoom)
+                    map.controller.setCenter(first)
+                } else if (followSinglePin && validPins.size == 1) {
+                    if (map.isAttachedToWindow && map.width > 0 && map.height > 0) {
+                        map.controller.animateTo(first)
+                    } else {
+                        map.controller.setCenter(first)
+                    }
+                }
+            }
         }
     }
 
-    DisposableEffect(lifecycleOwner, mapViewRef) {
+    DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> mapViewRef?.onResume()
-                Lifecycle.Event.ON_PAUSE -> mapViewRef?.onPause()
+                Lifecycle.Event.ON_RESUME -> runCatching { mapHolder.mapView?.onResume() }
+                Lifecycle.Event.ON_PAUSE -> runCatching { mapHolder.mapView?.onPause() }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            mapViewRef?.onDetach()
         }
     }
 
@@ -170,6 +202,7 @@ fun OsmMapView(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
+                ensureOsmConfigured(ctx)
                 MapView(ctx).apply {
                     setTileSource(TileSourceFactory.MAPNIK)
                     setMultiTouchControls(true)
@@ -177,9 +210,9 @@ fun OsmMapView(
                     minZoomLevel = 4.0
                     maxZoomLevel = 20.0
                     controller.setZoom(initialZoom)
-                    primaryPoint?.let {
-                        controller.setCenter(it)
-                        hasInitialCentered = true
+                    primaryPoint?.let { pt ->
+                        controller.setCenter(pt)
+                        mapHolder.hasCentered = true
                     }
 
                     // Prevent parent verticalScroll from stealing touch gestures while panning map
@@ -197,41 +230,61 @@ fun OsmMapView(
                         }
                         false
                     }
-                    mapViewRef = this
+                    mapHolder.mapView = this
                 }
             },
             update = { map ->
-                map.overlays.removeAll { it is Marker }
-                pins.forEach { pin ->
-                    val marker = Marker(map).apply {
-                        id = pin.id
-                        position = GeoPoint(pin.latitude, pin.longitude)
-                        title = pin.title
-                        snippet = pin.snippet
-                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
-                        icon = markerIcons[pin.status] ?: markerIcons[SafetyStatus.NORMAL]
-                        setOnMarkerClickListener { m, _ ->
-                            if (onPinClick != null) {
-                                if (m.isInfoWindowShown) {
-                                    onPinClick(pin)
-                                } else {
-                                    m.showInfoWindow()
-                                    map.controller.animateTo(m.position)
+                runCatching {
+                    InfoWindow.closeAllInfoWindowsOn(map)
+                    map.overlays.removeAll { it is Marker }
+                    validPins.forEach { pin ->
+                        val marker = Marker(map).apply {
+                            id = pin.id
+                            position = GeoPoint(pin.latitude, pin.longitude)
+                            title = pin.title
+                            snippet = pin.snippet
+                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                            icon = markerIcons[pin.status] ?: markerIcons[SafetyStatus.NORMAL]
+                            setOnMarkerClickListener { m, _ ->
+                                runCatching {
+                                    if (onPinClick != null) {
+                                        if (m.isInfoWindowShown) {
+                                            onPinClick(pin)
+                                        } else {
+                                            m.showInfoWindow()
+                                            map.controller.animateTo(m.position)
+                                        }
+                                    } else {
+                                        if (m.isInfoWindowShown) m.closeInfoWindow() else m.showInfoWindow()
+                                        map.controller.animateTo(m.position)
+                                    }
                                 }
-                            } else {
-                                if (m.isInfoWindowShown) m.closeInfoWindow() else m.showInfoWindow()
-                                map.controller.animateTo(m.position)
+                                true
                             }
-                            true
                         }
+                        map.overlays.add(marker)
                     }
-                    map.overlays.add(marker)
+                    if (!mapHolder.hasCentered && primaryPoint != null) {
+                        mapHolder.hasCentered = true
+                        map.controller.setZoom(initialZoom)
+                        map.controller.setCenter(primaryPoint)
+                    }
+                    map.invalidate()
                 }
-                map.invalidate()
+            },
+            onRelease = { map ->
+                runCatching {
+                    InfoWindow.closeAllInfoWindowsOn(map)
+                    map.onPause()
+                    map.onDetach()
+                }
+                if (mapHolder.mapView === map) {
+                    mapHolder.mapView = null
+                }
             },
         )
 
-        if (showControls && pins.isNotEmpty()) {
+        if (showControls && validPins.isNotEmpty()) {
             Column(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
@@ -240,20 +293,21 @@ fun OsmMapView(
             ) {
                 SmallFloatingActionButton(
                     onClick = {
-                        val map = mapViewRef ?: return@SmallFloatingActionButton
-                        if (pins.size == 1) {
-                            val p = pins.first()
-                            map.controller.animateTo(GeoPoint(p.latitude, p.longitude), initialZoom, 600L)
-                        } else if (pins.size > 1) {
-                            val lats = pins.map { it.latitude }
-                            val lngs = pins.map { it.longitude }
-                            val box = BoundingBox(
-                                (lats.maxOrNull() ?: 0.0) + 0.0008,
-                                (lngs.maxOrNull() ?: 0.0) + 0.0008,
-                                (lats.minOrNull() ?: 0.0) - 0.0008,
-                                (lngs.minOrNull() ?: 0.0) - 0.0008,
-                            )
-                            map.zoomToBoundingBox(box, true, 64)
+                        val map = mapHolder.mapView ?: return@SmallFloatingActionButton
+                        runCatching {
+                            if (validPins.size == 1) {
+                                val p = validPins.first()
+                                map.controller.animateTo(GeoPoint(p.latitude, p.longitude), initialZoom, 600L)
+                            } else if (validPins.size > 1) {
+                                val lats = validPins.map { it.latitude }
+                                val lngs = validPins.map { it.longitude }
+                                val north = ((lats.maxOrNull() ?: 0.0) + 0.0008).coerceIn(-85.0, 85.0)
+                                val south = ((lats.minOrNull() ?: 0.0) - 0.0008).coerceIn(-85.0, 85.0)
+                                val east = ((lngs.maxOrNull() ?: 0.0) + 0.0008).coerceIn(-180.0, 180.0)
+                                val west = ((lngs.minOrNull() ?: 0.0) - 0.0008).coerceIn(-180.0, 180.0)
+                                val box = BoundingBox(north, east, south, west)
+                                map.zoomToBoundingBox(box, true, 64)
+                            }
                         }
                     },
                     shape = CircleShape,
@@ -269,7 +323,7 @@ fun OsmMapView(
                 }
 
                 SmallFloatingActionButton(
-                    onClick = { mapViewRef?.controller?.zoomIn() },
+                    onClick = { runCatching { mapHolder.mapView?.controller?.zoomIn() } },
                     shape = CircleShape,
                     containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
                     contentColor = MaterialTheme.colorScheme.onSurface,
@@ -283,7 +337,7 @@ fun OsmMapView(
                 }
 
                 SmallFloatingActionButton(
-                    onClick = { mapViewRef?.controller?.zoomOut() },
+                    onClick = { runCatching { mapHolder.mapView?.controller?.zoomOut() } },
                     shape = CircleShape,
                     containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
                     contentColor = MaterialTheme.colorScheme.onSurface,

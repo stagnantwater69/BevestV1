@@ -489,13 +489,34 @@ class MonitoringRepositoryImpl @Inject constructor(
         }
 
         val bestTimestamp = candidates.maxOfOrNull { it.timestamp } ?: rawBest.timestamp
-        val bestGps = candidates
-            .filter { it.latitude != null && it.longitude != null }
+        val locatedCandidates = candidates.filter {
+            it.latitude != null && it.longitude != null &&
+                !it.locationSource.equals("NETWORK", ignoreCase = true)
+        }
+        val freshestActiveFix = locatedCandidates
+            .filter {
+                it.gpsFixed ||
+                    it.locationSource.equals("GPS", ignoreCase = true) ||
+                    it.locationSource.equals("WIFI", ignoreCase = true)
+            }
             .maxByOrNull { it.timestamp }
+        val freshestGps = locatedCandidates
+            .filter { it.gpsFixed || it.locationSource.equals("GPS", ignoreCase = true) }
+            .maxByOrNull { it.timestamp }
+        val freshestAny = locatedCandidates.maxByOrNull { it.timestamp }
+        val bestLocation = when {
+            freshestGps != null && freshestActiveFix != null &&
+                (freshestActiveFix.timestamp - freshestGps.timestamp) <= 20_000L -> freshestGps
+            freshestActiveFix != null -> freshestActiveFix
+            else -> freshestAny
+        }
         val resolvedReading = rawBest.copy(
             vestId = assignedVestId ?: rawBest.vestId.takeIf { it.isNotBlank() } ?: activeVestByWorker[workerId].orEmpty(),
-            latitude = rawBest.latitude ?: bestGps?.latitude,
-            longitude = rawBest.longitude ?: bestGps?.longitude,
+            latitude = bestLocation?.latitude,
+            longitude = bestLocation?.longitude,
+            gpsFixed = bestLocation?.gpsFixed ?: false,
+            locationSource = bestLocation?.locationSource,
+            locationAccuracyM = bestLocation?.locationAccuracyM,
             fallDetected = anyFall,
             motionState = if (anyFall) {
                 MotionState.FALL_DETECTED
