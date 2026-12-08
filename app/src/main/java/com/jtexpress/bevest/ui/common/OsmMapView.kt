@@ -1,13 +1,18 @@
 package com.jtexpress.bevest.ui.common
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
 import android.view.MotionEvent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -59,6 +64,62 @@ data class OsmPin(
     val status: SafetyStatus = SafetyStatus.NORMAL,
 )
 
+private class OsmMapHolder {
+    var mapView: MapView? = null
+    var hasInitialCentered: Boolean = false
+    var lastPins: List<OsmPin> = emptyList()
+}
+
+/**
+ * Wraps a Context so legacy receiver registrations inside OSMDroid always supply
+ * [Context.RECEIVER_NOT_EXPORTED] on Android 13/14+ (API 33/34), preventing
+ * SecurityException crashes when opening any screen containing a MapView.
+ */
+private class OsmSafeContextWrapper(base: Context) : ContextWrapper(base) {
+    override fun registerReceiver(receiver: BroadcastReceiver?, filter: IntentFilter?): Intent? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            super.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            super.registerReceiver(receiver, filter)
+        }
+    }
+
+    override fun registerReceiver(
+        receiver: BroadcastReceiver?,
+        filter: IntentFilter?,
+        broadcastPermission: String?,
+        scheduler: Handler?,
+    ): Intent? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            super.registerReceiver(receiver, filter, broadcastPermission, scheduler, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            super.registerReceiver(receiver, filter, broadcastPermission, scheduler)
+        }
+    }
+}
+
+private fun ensureOsmConfigured(context: Context) {
+    runCatching {
+        val appCtx = context.applicationContext
+        val basePath = File(appCtx.cacheDir, "osmdroid").apply { mkdirs() }
+        val tileCache = File(basePath, "tiles").apply { mkdirs() }
+        Configuration.getInstance().apply {
+            if (userAgentValue.isNullOrBlank()) {
+                load(appCtx, appCtx.getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
+                userAgentValue = appCtx.packageName.ifBlank { "com.jtexpress.bevest" }
+            }
+            osmdroidBasePath = basePath
+            osmdroidTileCache = tileCache
+        }
+    }
+}
+
+private fun OsmPin.hasValidCoords(): Boolean =
+    latitude.isFinite() &&
+        longitude.isFinite() &&
+        latitude in -85.05..85.05 &&
+        longitude in -180.0..180.0
+
 /**
  * Opens the given GPS coordinates directly in Google Maps (new browser tab or Google Maps app).
  */
@@ -96,29 +157,6 @@ fun openExternalMap(
     label: String = "Worker Location",
 ) = openInGoogleMaps(context, latitude, longitude, label)
 
-private class OsmMapHolder(
-    var mapView: MapView? = null,
-    var hasCentered: Boolean = false,
-)
-
-private fun ensureOsmConfigured(context: Context) {
-    runCatching {
-        val appCtx = context.applicationContext
-        val osmDir = File(appCtx.cacheDir, "osmdroid").apply { mkdirs() }
-        val tileDir = File(osmDir, "tiles").apply { mkdirs() }
-        val cfg = Configuration.getInstance()
-        if (cfg.userAgentValue.isNullOrBlank()) {
-            cfg.load(appCtx, appCtx.getSharedPreferences("osmdroid", Context.MODE_PRIVATE))
-            cfg.userAgentValue = appCtx.packageName.ifBlank { "com.jtexpress.bevest" }
-        }
-        cfg.osmdroidBasePath = osmDir
-        cfg.osmdroidTileCache = tileDir
-    }
-}
-
-private fun isValidCoordinate(lat: Double, lng: Double): Boolean =
-    lat.isFinite() && lng.isFinite() && lat in -85.05..85.05 && lng in -180.0..180.0
-
 /**
  * Free, zero-API-key interactive OpenStreetMap view powered by OSMDroid.
  * Supports single-worker live tracking (`WorkerDetailScreen`) and multi-worker site maps (`LiveMapScreen`).
@@ -136,17 +174,14 @@ fun OsmMapView(
     val lifecycleOwner = LocalLifecycleOwner.current
     val palette = LocalStatusPalette.current
 
-    // Configure OSMDroid paths + user-agent once so Android 10+ scoped storage & OSM tile servers work reliably
+    // Configure OSMDroid user-agent & app-private tile cache before creating MapView
     remember(context) {
         ensureOsmConfigured(context)
         true
     }
 
-    val validPins = remember(pins) {
-        pins.filter { isValidCoordinate(it.latitude, it.longitude) }
-    }
-
-    val mapHolder = remember { OsmMapHolder() }
+    val holder = remember { OsmMapHolder() }
+    val validPins = remember(pins) { pins.filter { it.hasValidCoords() } }
 
     // Pre-build status marker drawables for crisp rendering
     val markerIcons = remember(context, palette) {
@@ -165,12 +200,12 @@ fun OsmMapView(
 
     // Smoothly animate camera when single pin coordinates update live (posted to UI loop so layout is ready)
     LaunchedEffect(primaryPoint?.latitude, primaryPoint?.longitude, validPins.size) {
-        val map = mapHolder.mapView ?: return@LaunchedEffect
+        val map = holder.mapView ?: return@LaunchedEffect
         val first = primaryPoint ?: return@LaunchedEffect
         map.post {
             runCatching {
-                if (!mapHolder.hasCentered) {
-                    mapHolder.hasCentered = true
+                if (!holder.hasInitialCentered) {
+                    holder.hasInitialCentered = true
                     map.controller.setZoom(initialZoom)
                     map.controller.setCenter(first)
                 } else if (followSinglePin && validPins.size == 1) {
@@ -187,8 +222,8 @@ fun OsmMapView(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_RESUME -> runCatching { mapHolder.mapView?.onResume() }
-                Lifecycle.Event.ON_PAUSE -> runCatching { mapHolder.mapView?.onPause() }
+                Lifecycle.Event.ON_RESUME -> runCatching { holder.mapView?.onResume() }
+                Lifecycle.Event.ON_PAUSE -> runCatching { holder.mapView?.onPause() }
                 else -> Unit
             }
         }
@@ -203,16 +238,17 @@ fun OsmMapView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
                 ensureOsmConfigured(ctx)
-                MapView(ctx).apply {
+                val safeCtx = OsmSafeContextWrapper(ctx)
+                MapView(safeCtx).apply {
                     setTileSource(TileSourceFactory.MAPNIK)
                     setMultiTouchControls(true)
                     zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
                     minZoomLevel = 4.0
                     maxZoomLevel = 20.0
                     controller.setZoom(initialZoom)
-                    primaryPoint?.let { pt ->
-                        controller.setCenter(pt)
-                        mapHolder.hasCentered = true
+                    primaryPoint?.let {
+                        controller.setCenter(it)
+                        holder.hasInitialCentered = true
                     }
 
                     // Prevent parent verticalScroll from stealing touch gestures while panning map
@@ -230,13 +266,21 @@ fun OsmMapView(
                         }
                         false
                     }
-                    mapHolder.mapView = this
+                    holder.mapView = this
                 }
             },
             update = { map ->
+                if (holder.lastPins == validPins) return@AndroidView
+                holder.lastPins = validPins
                 runCatching {
                     InfoWindow.closeAllInfoWindowsOn(map)
-                    map.overlays.removeAll { it is Marker }
+                    val existingMarkers = map.overlays.filterIsInstance<Marker>()
+                    existingMarkers.forEach { m ->
+                        runCatching { m.closeInfoWindow() }
+                        runCatching { m.onDetach(map) }
+                    }
+                    map.overlays.removeAll(existingMarkers.toSet())
+
                     validPins.forEach { pin ->
                         val marker = Marker(map).apply {
                             id = pin.id
@@ -264,8 +308,8 @@ fun OsmMapView(
                         }
                         map.overlays.add(marker)
                     }
-                    if (!mapHolder.hasCentered && primaryPoint != null) {
-                        mapHolder.hasCentered = true
+                    if (!holder.hasInitialCentered && primaryPoint != null) {
+                        holder.hasInitialCentered = true
                         map.controller.setZoom(initialZoom)
                         map.controller.setCenter(primaryPoint)
                     }
@@ -275,12 +319,19 @@ fun OsmMapView(
             onRelease = { map ->
                 runCatching {
                     InfoWindow.closeAllInfoWindowsOn(map)
+                    map.overlays.filterIsInstance<Marker>().forEach { m ->
+                        runCatching { m.closeInfoWindow() }
+                        runCatching { m.onDetach(map) }
+                    }
+                    map.overlays.clear()
                     map.onPause()
                     map.onDetach()
                 }
-                if (mapHolder.mapView === map) {
-                    mapHolder.mapView = null
+                if (holder.mapView === map) {
+                    holder.mapView = null
                 }
+                holder.lastPins = emptyList()
+                holder.hasInitialCentered = false
             },
         )
 
@@ -293,7 +344,7 @@ fun OsmMapView(
             ) {
                 SmallFloatingActionButton(
                     onClick = {
-                        val map = mapHolder.mapView ?: return@SmallFloatingActionButton
+                        val map = holder.mapView ?: return@SmallFloatingActionButton
                         runCatching {
                             if (validPins.size == 1) {
                                 val p = validPins.first()
@@ -323,7 +374,7 @@ fun OsmMapView(
                 }
 
                 SmallFloatingActionButton(
-                    onClick = { runCatching { mapHolder.mapView?.controller?.zoomIn() } },
+                    onClick = { runCatching { holder.mapView?.controller?.zoomIn() } },
                     shape = CircleShape,
                     containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
                     contentColor = MaterialTheme.colorScheme.onSurface,
@@ -337,7 +388,7 @@ fun OsmMapView(
                 }
 
                 SmallFloatingActionButton(
-                    onClick = { runCatching { mapHolder.mapView?.controller?.zoomOut() } },
+                    onClick = { runCatching { holder.mapView?.controller?.zoomOut() } },
                     shape = CircleShape,
                     containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
                     contentColor = MaterialTheme.colorScheme.onSurface,
@@ -417,4 +468,3 @@ private fun createPinDrawable(context: Context, color: Color): BitmapDrawable {
 
     return BitmapDrawable(context.resources, bitmap)
 }
-
