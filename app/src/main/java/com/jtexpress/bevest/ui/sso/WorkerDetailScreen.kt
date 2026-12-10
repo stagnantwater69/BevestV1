@@ -121,7 +121,7 @@ fun WorkerDetailScreen(
                 listOf(
                     VitalLogEntry(
                         timestamp = if (r.timestamp > 0L) r.timestamp else System.currentTimeMillis(),
-                        heartRate = r.heartRate,
+                        heartRate = r.heartRate?.takeIf { it > 0 },
                         temperature = r.temperature,
                     ),
                 )
@@ -179,7 +179,7 @@ fun WorkerDetailScreen(
                     IdentityHeader(
                         name = worker.fullName.ifBlank { worker.workerId },
                         photoUrl = worker.photoUrl,
-                        vestId = worker.assignedVestId,
+                        vestId = worker.assignedVestId ?: reading?.vestId?.takeIf { it.isNotBlank() },
                         status = state.status,
                         stale = state.stale,
                         lastUpdate = reading?.timestamp?.takeIf { it > 0 },
@@ -197,6 +197,7 @@ fun WorkerDetailScreen(
 
                     VitalSignsCombinedCard(
                         heartRate = reading?.heartRate,
+                        hrContact = reading?.hrContact,
                         temperature = reading?.temperature,
                         hrStatus = state.hrStatus,
                         tempStatus = state.tempStatus,
@@ -410,6 +411,7 @@ fun WorkerDetailScreen(
 @Composable
 private fun VitalSignsCombinedCard(
     heartRate: Int?,
+    hrContact: Boolean?,
     temperature: Double?,
     hrStatus: SafetyStatus,
     tempStatus: SafetyStatus,
@@ -419,9 +421,13 @@ private fun VitalSignsCombinedCard(
     onClick: () -> Unit,
 ) {
     val palette = LocalStatusPalette.current
-    val hrColor = when (hrStatus) {
-        SafetyStatus.DANGER, SafetyStatus.EMERGENCY -> palette.danger
-        SafetyStatus.WARNING -> palette.warning
+    val hasValidHr = heartRate != null && heartRate > 0
+    val isMeasuringHr = !hasValidHr && hrContact == true
+    val isNoHrContact = !hasValidHr && (hrContact == false || (hrContact == null && heartRate != null))
+    val hrColor = when {
+        isNoHrContact || isMeasuringHr -> palette.offline
+        hrStatus == SafetyStatus.DANGER || hrStatus == SafetyStatus.EMERGENCY -> palette.danger
+        hrStatus == SafetyStatus.WARNING -> palette.warning
         else -> palette.normal
     }
     val tempColor = when (tempStatus) {
@@ -507,15 +513,19 @@ private fun VitalSignsCombinedCard(
                     }
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text(
-                            text = heartRate?.toString() ?: "—",
+                            text = when {
+                                hasValidHr -> heartRate.toString()
+                                isMeasuringHr -> "..."
+                                else -> "—"
+                            },
                             style = VitalStyle,
-                            color = if (!stale && hrStatus != SafetyStatus.NORMAL) {
-                                hrColor
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
+                            color = when {
+                                !stale && hasValidHr && hrStatus != SafetyStatus.NORMAL -> hrColor
+                                !hasValidHr -> MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> MaterialTheme.colorScheme.onSurface
                             },
                         )
-                        if (heartRate != null) {
+                        if (hasValidHr) {
                             Text(
                                 text = " BPM",
                                 style = MaterialTheme.typography.titleMedium,
@@ -528,7 +538,47 @@ private fun VitalSignsCombinedCard(
                             )
                         }
                     }
-                    if (!stale && hrStatus != SafetyStatus.NORMAL) {
+                    if (!stale && isNoHrContact) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.warning.copy(alpha = 0.14f),
+                        ) {
+                            Text(
+                                text = "No skin contact",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.warning,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                        Text(
+                            text = "Sensor not touching skin",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else if (!stale && isMeasuringHr) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.offline.copy(alpha = 0.14f),
+                        ) {
+                            Text(
+                                text = "Measuring...",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                        Text(
+                            text = "Detecting pulse",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else if (!stale && hasValidHr && hrStatus != SafetyStatus.NORMAL) {
                         Text(
                             text = if (hrStatus == SafetyStatus.DANGER) "Danger threshold reached" else "Warning threshold reached",
                             style = MaterialTheme.typography.labelSmall,
@@ -720,10 +770,12 @@ private fun VitalLogsSheet(
                     contentPadding = PaddingValues(bottom = Spacing.xxl),
                 ) {
                     items(logs, key = { it.timestamp }) { entry ->
+                        val validEntryHr = entry.heartRate?.takeIf { it > 0 }
                         val hrTint = when {
-                            entry.heartRate == null || ageBracket == null -> palette.normal
-                            entry.heartRate >= ageBracket.hrDanger || entry.heartRate <= ageBracket.hrLowDanger -> palette.danger
-                            entry.heartRate >= ageBracket.hrWarning || entry.heartRate <= ageBracket.hrLowWarning -> palette.warning
+                            validEntryHr == null -> palette.offline
+                            ageBracket == null -> palette.normal
+                            validEntryHr >= ageBracket.hrDanger || validEntryHr <= ageBracket.hrLowDanger -> palette.danger
+                            validEntryHr >= ageBracket.hrWarning || validEntryHr <= ageBracket.hrLowWarning -> palette.warning
                             else -> palette.normal
                         }
                         val tempTint = when {
@@ -769,10 +821,14 @@ private fun VitalLogsSheet(
                                         modifier = Modifier.size(16.dp),
                                     )
                                     Text(
-                                        entry.heartRate?.let { "$it BPM" } ?: "—",
+                                        validEntryHr?.let { "$it BPM" } ?: "No contact",
                                         style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                        color = if (hrTint != palette.normal) hrTint else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (validEntryHr != null) FontWeight.Medium else FontWeight.Normal,
+                                        color = when {
+                                            validEntryHr == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            hrTint != palette.normal -> hrTint
+                                            else -> MaterialTheme.colorScheme.onSurface
+                                        },
                                     )
                                 }
                                 Row(

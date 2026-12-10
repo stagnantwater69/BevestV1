@@ -63,6 +63,7 @@ fun DataSnapshot.toSensorReading(workerId: String): SensorReading? {
         workerId = workerId,
         vestId = str("vestId").orEmpty(),
         heartRate = int("heartRate"),
+        hrContact = if (hasChild("hrContact")) bool("hrContact") else null,
         temperature = dbl("temperature"),
         motionState = if (fall && motion != MotionState.FALL_DETECTED) MotionState.FALL_DETECTED else motion,
         fallDetected = fall || motion == MotionState.FALL_DETECTED,

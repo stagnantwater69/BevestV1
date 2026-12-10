@@ -125,6 +125,7 @@ data class SensorReading(
     val workerId: String = "",
     val vestId: String = "",
     val heartRate: Int? = null,
+    val hrContact: Boolean? = null,
     val temperature: Double? = null,
     val motionState: MotionState = MotionState.UNKNOWN,
     val fallDetected: Boolean = false,
@@ -137,7 +138,18 @@ data class SensorReading(
     val wifiRssi: Int? = null,
     val safetyResponse: SafetyResponseState = SafetyResponseState.NONE,
     val timestamp: Long = 0L,
-)
+) {
+    /**
+     * True when the MAX30102 pulse sensor detects skin/finger contact (`irValue >= 50000`).
+     * Falls back to `heartRate > 0` for older firmware payloads that omit `hrContact`.
+     */
+    val hasHeartRateContact: Boolean
+        get() = when (hrContact) {
+            true -> true
+            false -> false
+            null -> (heartRate ?: 0) > 0
+        }
+}
 
 data class VitalLogEntry(
     val timestamp: Long = 0L,

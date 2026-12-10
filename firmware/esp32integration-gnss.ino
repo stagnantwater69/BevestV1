@@ -608,12 +608,14 @@ void setup() {
   }
 
   // 6. Start Background FreeRTOS Task for Firebase Cloud Sync so sensor polling never blocks
+  // Run at tskIDLE_PRIORITY (0) on Core 0 so FreeRTOS time-slicing always lets
+  // IDLE0 reset the CPU 0 Task Watchdog during slow TLS / Firebase waits.
   xTaskCreatePinnedToCore(
     firebaseCloudTask,
     "FirebaseCloudTask",
-    12288,
+    16384,
     NULL,
-    1,
+    tskIDLE_PRIORITY,
     NULL,
     0
   );
@@ -981,8 +983,8 @@ void initFirebaseService() {
   config.api_key = FIREBASE_API_KEY;
   config.database_url = FIREBASE_DATABASE_URL;
   config.token_status_callback = tokenStatusCallback;
-  config.timeout.serverResponse = 10 * 1000;
-  config.timeout.socketConnection = 10 * 1000;
+  config.timeout.serverResponse = 5 * 1000;
+  config.timeout.socketConnection = 5 * 1000;
 
   // Authenticate using the shared BeVest device account (no anonymous user creation)
   Serial.printf("[Firebase] 🔐 Signing in as shared device account (%s)...\n", DEVICE_EMAIL);
@@ -1166,18 +1168,21 @@ void firebaseCloudTask(void* pvParameters) {
     if (currentMinute > 28000000ULL && currentMinute != lastVitalLogMinute) {
       lastVitalLogMinute = currentMinute;
       pushVitalLogToFirebase();
+      vTaskDelay(pdMS_TO_TICKS(15));
     }
 
     // 9. Periodic Vest Heartbeat Push & Remote Wi-Fi Command Check
     if (now - lastVestLive >= VESTLIVE_INTERVAL_MS) {
       lastVestLive = now;
       pushVestLiveToFirebase();
+      vTaskDelay(pdMS_TO_TICKS(15));
     }
 
     static unsigned long lastWifiCmdCheck = 0;
     if (now - lastWifiCmdCheck >= 4000) {
       lastWifiCmdCheck = now;
       checkRemoteWifiCommand();
+      vTaskDelay(pdMS_TO_TICKS(15));
     }
 
     // 10. Sync Fall Detection Sensitivity Thresholds from Developer Settings (every 10s)
@@ -1185,6 +1190,7 @@ void firebaseCloudTask(void* pvParameters) {
     if (now - lastFallThreshCheck >= 10000) {
       lastFallThreshCheck = now;
       checkRemoteFallThresholds();
+      vTaskDelay(pdMS_TO_TICKS(15));
     }
 
     // 11. Free Wi-Fi Geolocation Fallback via beaconDB when GNSS has no satellite fix
@@ -1265,8 +1271,9 @@ void updateWifiGeolocationFallback() {
 
   WiFiClientSecure geoClient;
   geoClient.setInsecure();
+  geoClient.setTimeout(4);
   HTTPClient geoHttp;
-  geoHttp.setTimeout(5000);
+  geoHttp.setTimeout(3500);
   if (!geoHttp.begin(geoClient, "https://api.beacondb.net/v1/geolocate")) {
     return;
   }
@@ -1400,6 +1407,7 @@ void pushReadingToFirebase(bool isFallEvent) {
   json.set("macAddress", esp32MacAddress);
   json.set("serialNumber", esp32SerialNumber);
   json.set("heartRate", heartBPM);
+  json.set("hrContact", maxOk && (irValue >= 50000));
   json.set("temperature", (double)bodyTempC);
   json.set("motionState", sendMotion);
   json.set("fallDetected", sendFall);
@@ -1840,8 +1848,12 @@ void readHeartRate() {
   }
 
   irValue = particleSensor.getIR();
+  static unsigned long hrContactStartMs = 0;
+  const unsigned long HR_CONTACT_WARMUP_MS = 3000UL;
 
   if (irValue < 50000) {
+    hrContactStartMs = 0;
+    lastBeat = 0;
     beatsPerMinute = 0;
     beatAvg = 0;
     rateCount = 0;
@@ -1855,9 +1867,20 @@ void readHeartRate() {
       spO2     = 0;
     }
   } else {
+    unsigned long now = millis();
+    if (hrContactStartMs == 0) {
+      hrContactStartMs = now;
+      lastBeat = now;
+      beatsPerMinute = 0;
+      beatAvg = 0;
+      rateCount = 0;
+      rateSpot = 0;
+      heartBPM = 0;
+    }
+
     if (checkForBeat(irValue)) {
-      long delta = millis() - lastBeat;
-      lastBeat = millis();
+      long delta = now - lastBeat;
+      lastBeat = now;
 
       if (delta > 0) {
         beatsPerMinute = 60.0f / (delta / 1000.0f);
@@ -1881,8 +1904,13 @@ void readHeartRate() {
       }
     }
 
-    // Populate heartBPM for Firebase & mobile app live readings
-    heartBPM = (beatAvg > 0) ? beatAvg : (int)beatsPerMinute;
+    // Hold heartBPM at 0 for the first 3 seconds of fresh skin contact so the
+    // moving average stabilizes before reporting BPM or triggering LOW HR alerts.
+    if (now - hrContactStartMs < HR_CONTACT_WARMUP_MS) {
+      heartBPM = 0;
+    } else {
+      heartBPM = (beatAvg > 0) ? beatAvg : (int)beatsPerMinute;
+    }
   }
 }
 

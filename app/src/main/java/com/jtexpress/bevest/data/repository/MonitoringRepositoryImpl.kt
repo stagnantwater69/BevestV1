@@ -130,9 +130,10 @@ class MonitoringRepositoryImpl @Inject constructor(
 
         val minuteBucket = ts / 60_000L
         val minuteEpochMs = minuteBucket * 60_000L
+        val validHr = reading.heartRate?.takeIf { it > 0 }
         val entry = VitalLogEntry(
             timestamp = minuteEpochMs,
-            heartRate = reading.heartRate,
+            heartRate = validHr,
             temperature = reading.temperature,
         )
 
@@ -149,7 +150,7 @@ class MonitoringRepositoryImpl @Inject constructor(
             val payload = mapOf(
                 "vestId" to reading.vestId,
                 "workerId" to workerId,
-                "heartRate" to reading.heartRate,
+                "heartRate" to validHr,
                 "temperature" to reading.temperature,
                 "timestamp" to minuteEpochMs,
             )

@@ -12,7 +12,7 @@
 //  - DS18B20 Digital Thermometer (OneWire: GPIO4) -> Body Temperature
 //  - Physical Safety/SOS Button (GPIO15 / D15 with INPUT_PULLUP) -> 1-click
 //  Safety Response / 3s Worker Trigger
-//  - On-Board BOOT Button (GPIO0 with INPUT_PULLUP) -> 3-second Reset
+//  - On-Board BOOT Button (GPIO0 with INPUT_PULLUP) -> 3-second Resetsdx                                                               
 //  (Independent of D15)
 //  - Active Buzzer (GPIO25 or GPIO2) -> Siren & Auditory Feedback
 //  - On-Board LED (GPIO2) -> BLE Pairing Blinker / Online Indicator
@@ -510,13 +510,13 @@ class ServerCallbacks : public BLEServerCallbacks {
 // small BTC task stack); full JSON parsing and NVS saving run safely in loop().
 class ConfigCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *pCharacteristic) {
-    std::string val = pCharacteristic->getValue();
+    auto val = pCharacteristic->getValue();
     if (val.length() > 0) {
       size_t copyLen = val.length();
       if (copyLen >= sizeof(rxRawPayload)) {
         copyLen = sizeof(rxRawPayload) - 1;
       }
-      memcpy(rxRawPayload, val.data(), copyLen);
+      memcpy(rxRawPayload, val.c_str(), copyLen);
       rxRawPayload[copyLen] = '\0';
       newConfigReceived = true;
     }
@@ -675,11 +675,13 @@ void setup() {
   }
 
   // 6. Start Background FreeRTOS Task for Firebase Cloud Sync only when NOT in
-  // BLE Pairing Mode (saves 12KB DRAM while BLE is active; after BLE saves new
+  // BLE Pairing Mode (saves 16KB DRAM while BLE is active; after BLE saves new
   // Wi-Fi, ESP32 reboots cleanly into full Wi-Fi + Firebase mode).
+  // Run at tskIDLE_PRIORITY (0) on Core 0 so FreeRTOS time-slicing always lets
+  // IDLE0 reset the CPU 0 Task Watchdog during slow TLS / Firebase waits.
   if (!inProvisioningMode) {
-    xTaskCreatePinnedToCore(firebaseCloudTask, "FirebaseCloudTask", 12288, NULL,
-                            1, NULL, 0);
+    xTaskCreatePinnedToCore(firebaseCloudTask, "FirebaseCloudTask", 16384, NULL,
+                            tskIDLE_PRIORITY, NULL, 0);
   }
 }
 
@@ -1083,8 +1085,8 @@ void initFirebaseService() {
   config.api_key = FIREBASE_API_KEY;
   config.database_url = FIREBASE_DATABASE_URL;
   config.token_status_callback = tokenStatusCallback;
-  config.timeout.serverResponse = 10 * 1000;
-  config.timeout.socketConnection = 10 * 1000;
+  config.timeout.serverResponse = 5 * 1000;
+  config.timeout.socketConnection = 5 * 1000;
 
   // Authenticate using the shared BeVest device account (no anonymous user
   // creation)
@@ -1295,6 +1297,7 @@ void firebaseCloudTask(void *pvParameters) {
     if (!pendingSafetyResponseSync && (now - lastSafetyCmdCheck >= 1200)) {
       lastSafetyCmdCheck = now;
       checkRemoteSafetyResponse();
+      vTaskDelay(pdMS_TO_TICKS(15));
     }
 
     // 7. Immediate Vital / SOS Push or Periodic Telemetry Push
@@ -1302,6 +1305,7 @@ void firebaseCloudTask(void *pvParameters) {
       pendingImmediatePush = false;
       lastPush = now;
       pushReadingToFirebase(false);
+      vTaskDelay(pdMS_TO_TICKS(15));
     }
 
     // 8. Push 1-Minute Heart Rate & Body Temperature Log
@@ -1310,18 +1314,21 @@ void firebaseCloudTask(void *pvParameters) {
     if (currentMinute > 28000000ULL && currentMinute != lastVitalLogMinute) {
       lastVitalLogMinute = currentMinute;
       pushVitalLogToFirebase();
+      vTaskDelay(pdMS_TO_TICKS(15));
     }
 
     // 9. Periodic Vest Heartbeat Push & Remote Wi-Fi Command Check
     if (now - lastVestLive >= VESTLIVE_INTERVAL_MS) {
       lastVestLive = now;
       pushVestLiveToFirebase();
+      vTaskDelay(pdMS_TO_TICKS(15));
     }
 
     static unsigned long lastWifiCmdCheck = 0;
     if (now - lastWifiCmdCheck >= 4000) {
       lastWifiCmdCheck = now;
       checkRemoteWifiCommand();
+      vTaskDelay(pdMS_TO_TICKS(15));
     }
 
     // 10. Sync Fall Detection Sensitivity Thresholds from Developer Settings
@@ -1330,6 +1337,7 @@ void firebaseCloudTask(void *pvParameters) {
     if (now - lastFallThreshCheck >= 10000) {
       lastFallThreshCheck = now;
       checkRemoteFallThresholds();
+      vTaskDelay(pdMS_TO_TICKS(15));
     }
 
     // 11. Free Wi-Fi Geolocation Fallback via beaconDB when GNSS has no satellite fix
@@ -1419,8 +1427,9 @@ void updateWifiGeolocationFallback() {
 
   WiFiClientSecure geoClient;
   geoClient.setInsecure();
+  geoClient.setTimeout(4);
   HTTPClient geoHttp;
-  geoHttp.setTimeout(5000);
+  geoHttp.setTimeout(3500);
   if (!geoHttp.begin(geoClient, "https://api.beacondb.net/v1/geolocate")) {
     return;
   }
@@ -1582,6 +1591,7 @@ void pushReadingToFirebase(bool isFallEvent) {
   json.set("macAddress", esp32MacAddress);
   json.set("serialNumber", esp32SerialNumber);
   json.set("heartRate", heartBPM);
+  json.set("hrContact", maxOk && (irValue >= 50000));
   json.set("temperature", (double)bodyTempC);
   json.set("motionState", sendMotion);
   json.set("fallDetected", sendFall);
@@ -2065,8 +2075,12 @@ void readHeartRate() {
   }
 
   irValue = particleSensor.getIR();
+  static unsigned long hrContactStartMs = 0;
+  const unsigned long HR_CONTACT_WARMUP_MS = 3000UL;
 
   if (irValue < 50000) {
+    hrContactStartMs = 0;
+    lastBeat = 0;
     beatsPerMinute = 0;
     beatAvg = 0;
     rateCount = 0;
@@ -2080,9 +2094,20 @@ void readHeartRate() {
       spO2 = 0;
     }
   } else {
+    unsigned long now = millis();
+    if (hrContactStartMs == 0) {
+      hrContactStartMs = now;
+      lastBeat = now;
+      beatsPerMinute = 0;
+      beatAvg = 0;
+      rateCount = 0;
+      rateSpot = 0;
+      heartBPM = 0;
+    }
+
     if (checkForBeat(irValue)) {
-      long delta = millis() - lastBeat;
-      lastBeat = millis();
+      long delta = now - lastBeat;
+      lastBeat = now;
 
       if (delta > 0) {
         beatsPerMinute = 60.0f / (delta / 1000.0f);
@@ -2106,8 +2131,13 @@ void readHeartRate() {
       }
     }
 
-    // Populate heartBPM for Firebase & mobile app live readings
-    heartBPM = (beatAvg > 0) ? beatAvg : (int)beatsPerMinute;
+    // Hold heartBPM at 0 for the first 3 seconds of fresh skin contact so the
+    // moving average stabilizes before reporting BPM or triggering LOW HR alerts.
+    if (now - hrContactStartMs < HR_CONTACT_WARMUP_MS) {
+      heartBPM = 0;
+    } else {
+      heartBPM = (beatAvg > 0) ? beatAvg : (int)beatsPerMinute;
+    }
   }
 }
 

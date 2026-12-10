@@ -111,7 +111,7 @@ class WorkerDetailViewModel @Inject constructor(
                 )
                 is Outcome.Success -> combine(
                     monitoringRepository.observeReading(workerId).onEach { reading ->
-                        reading?.heartRate?.let { hr ->
+                        reading?.heartRate?.takeIf { it > 0 }?.let { hr ->
                             heartRateHistory.update { (it + hr).takeLast(HISTORY_SIZE) }
                         }
                         if (reading?.safetyResponse == SafetyResponseState.ACKNOWLEDGED) {

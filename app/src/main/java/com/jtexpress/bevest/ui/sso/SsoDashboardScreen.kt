@@ -381,18 +381,28 @@ fun WorkerLiveRow(
                                 softWrap = false,
                                 modifier = Modifier.align(Alignment.CenterVertically),
                             )
-                            live.reading?.heartRate?.let { hr ->
-                                val hrTint = when (live.hrStatus) {
-                                    SafetyStatus.DANGER, SafetyStatus.EMERGENCY -> palette.danger
-                                    SafetyStatus.WARNING -> palette.warning
-                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            live.reading?.let { r ->
+                                val hr = r.heartRate
+                                if (hr != null || r.hrContact != null) {
+                                    val validHr = hr != null && hr > 0
+                                    val hrLabel = when {
+                                        validHr -> "$hr"
+                                        r.hrContact == true -> "..."
+                                        else -> "No contact"
+                                    }
+                                    val hrTint = when {
+                                        !validHr -> palette.offline
+                                        live.hrStatus == SafetyStatus.DANGER || live.hrStatus == SafetyStatus.EMERGENCY -> palette.danger
+                                        live.hrStatus == SafetyStatus.WARNING -> palette.warning
+                                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                    VitalInline(
+                                        icon = BevestIcons.HeartRate,
+                                        value = hrLabel,
+                                        tint = hrTint,
+                                        bold = validHr && live.hrStatus != SafetyStatus.NORMAL,
+                                    )
                                 }
-                                VitalInline(
-                                    icon = BevestIcons.HeartRate,
-                                    value = "$hr",
-                                    tint = hrTint,
-                                    bold = live.hrStatus != SafetyStatus.NORMAL,
-                                )
                             }
                             live.reading?.temperature?.let { t ->
                                 val tempTint = when (live.tempStatus) {
