@@ -47,6 +47,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.jtexpress.bevest.data.ble.BleConnectionState
 import com.jtexpress.bevest.data.ble.DiscoveredBleVest
 import com.jtexpress.bevest.data.wifi.NearbyWifiNetwork
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -354,9 +355,11 @@ fun VestDetailScreen(
         }
     }
     val state = viewModel.state.collectAsStateWithLifecycle().value
+    val reassignedNotice = viewModel.reassignedNotice.collectAsStateWithLifecycle().value
     val palette = LocalStatusPalette.current
     var confirmUnassign by remember { mutableStateOf(false) }
     var showAssignWorkerDialog by remember { mutableStateOf(false) }
+    var pendingTransferWorker by remember { mutableStateOf<Worker?>(null) }
     var showChangeWifiDialog by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
@@ -612,15 +615,71 @@ fun VestDetailScreen(
     }
 
     if (showAssignWorkerDialog && state.vest != null) {
+        val currentVest = state.vest
         AssignWorkerToVestDialog(
-            vest = state.vest,
+            vest = currentVest,
             workers = state.activeWorkers,
+            assignments = state.assignments,
             assigning = state.assigningWorker,
             onSelectWorker = { selectedWorkerId ->
                 showAssignWorkerDialog = false
-                viewModel.assignToWorker(selectedWorkerId, actorId)
+                val targetWorker = state.activeWorkers.firstOrNull { it.workerId == selectedWorkerId }
+                val isVestAlreadyAssigned = !currentVest.assignedWorkerId.isNullOrBlank()
+                val targetHasAnotherVest = !targetWorker?.assignedVestId.isNullOrBlank() &&
+                    targetWorker?.assignedVestId != currentVest.vestId
+                if (targetWorker != null && (isVestAlreadyAssigned || targetHasAnotherVest)) {
+                    pendingTransferWorker = targetWorker
+                } else {
+                    viewModel.assignToWorker(selectedWorkerId, actorId)
+                }
             },
             onDismiss = { showAssignWorkerDialog = false },
+        )
+    }
+
+    val transferTarget = pendingTransferWorker
+    if (transferTarget != null && state.vest != null) {
+        val currentVest = state.vest
+        val targetName = transferTarget.fullName.ifBlank { transferTarget.workerId }
+        val currentWearerName = currentVest.assignedWorkerId
+            ?.takeIf { it.isNotBlank() }
+            ?.let { state.workerNameById[it] ?: it }
+        val transferMessage = buildString {
+            if (currentWearerName != null) {
+                append("Do you want to transfer Vest ${currentVest.vestId} from $currentWearerName to $targetName?")
+            } else {
+                append("Do you want to transfer Vest ${currentVest.vestId} to $targetName?")
+            }
+            if (!transferTarget.assignedVestId.isNullOrBlank() && transferTarget.assignedVestId != currentVest.vestId) {
+                append("\n\nNote: $targetName's current vest (${transferTarget.assignedVestId}) will be unassigned.")
+            }
+        }
+        ConfirmationDialog(
+            title = "Transfer Vest",
+            message = transferMessage,
+            confirmLabel = "Transfer",
+            onConfirm = {
+                pendingTransferWorker = null
+                viewModel.assignToWorker(transferTarget.workerId, actorId)
+            },
+            onDismiss = { pendingTransferWorker = null },
+        )
+    }
+
+    reassignedNotice?.let { notice ->
+        AlertDialog(
+            onDismissRequest = viewModel::dismissReassignedNotice,
+            title = { Text("Vest Reassigned") },
+            text = {
+                Text(
+                    "Vest ${notice.vestId} has been reassigned. Please make sure to transfer the vest to ${notice.workerName}.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = viewModel::dismissReassignedNotice) {
+                    Text("OK")
+                }
+            },
         )
     }
 
@@ -647,6 +706,7 @@ fun VestDetailScreen(
 private fun AssignWorkerToVestDialog(
     vest: Vest,
     workers: List<Worker>,
+    assignments: List<com.jtexpress.bevest.domain.model.VestAssignment>,
     assigning: Boolean,
     onSelectWorker: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -654,11 +714,27 @@ private fun AssignWorkerToVestDialog(
     val palette = LocalStatusPalette.current
     var searchQuery by remember { mutableStateOf("") }
 
-    val candidateWorkers = remember(workers, vest.assignedWorkerId, searchQuery) {
+    val candidateWorkers = remember(workers, assignments, vest.assignedWorkerId, vest.vestId, searchQuery) {
         val q = searchQuery.trim().lowercase()
+        val assignedId = vest.assignedWorkerId?.trim().orEmpty()
+        val vestIdClean = vest.vestId.trim()
+        val openAssignedIds = assignments
+            .filter { it.unassignedAt == null && it.workerId.isNotBlank() }
+            .map { it.workerId.trim().lowercase() }
+            .toSet()
+
         workers.filter { w ->
-            w.workerId != vest.assignedWorkerId &&
-                (q.isBlank() || w.fullName.lowercase().contains(q) || w.workerId.lowercase().contains(q))
+            val wId = w.workerId.trim()
+            val isCurrentAssignedById = assignedId.isNotBlank() && wId.equals(assignedId, ignoreCase = true)
+            val isCurrentAssignedByName = assignedId.isNotBlank() && w.fullName.trim().equals(assignedId, ignoreCase = true)
+            val isCurrentAssignedByVestLink = !w.assignedVestId.isNullOrBlank() &&
+                w.assignedVestId.trim().equals(vestIdClean, ignoreCase = true)
+            val isCurrentAssignedByHistory = wId.lowercase() in openAssignedIds
+            !isCurrentAssignedById &&
+                !isCurrentAssignedByName &&
+                !isCurrentAssignedByVestLink &&
+                !isCurrentAssignedByHistory &&
+                (q.isBlank() || w.fullName.lowercase().contains(q) || wId.lowercase().contains(q))
         }
     }
 
@@ -682,31 +758,24 @@ private fun AssignWorkerToVestDialog(
                     .padding(Spacing.lg),
                 verticalArrangement = Arrangement.spacedBy(Spacing.md),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Icon(
-                        BevestIcons.Workers,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
+                    Text(
+                        text = if (vest.assignedWorkerId.isNullOrBlank()) {
+                            "Assign ${vest.vestId} to Worker"
+                        } else {
+                            "Reassign ${vest.vestId} to Another Worker"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
                     )
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = if (vest.assignedWorkerId.isNullOrBlank()) {
-                                "Assign ${vest.vestId} to Worker"
-                            } else {
-                                "Reassign ${vest.vestId} to Another Worker"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = "Select an active worker to wear and be monitored by this vest",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    Text(
+                        text = "Select an active worker to wear and be monitored by this vest",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
 
                 FormField(

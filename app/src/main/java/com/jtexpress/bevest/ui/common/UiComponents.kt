@@ -839,6 +839,9 @@ fun EmptyState(
     icon: ImageVector = BevestIcons.EmptyInbox,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
+    secondaryActionLabel: String? = null,
+    onSecondaryAction: (() -> Unit)? = null,
+    secondaryActionIcon: ImageVector? = null,
 ) {
     Column(
         modifier = modifier.fillMaxSize().padding(Spacing.xxl),
@@ -878,6 +881,14 @@ fun EmptyState(
                 text = actionLabel,
                 onClick = onAction,
                 icon = BevestIcons.Add,
+                modifier = Modifier.widthIn(max = 280.dp),
+            )
+        }
+        if (secondaryActionLabel != null && onSecondaryAction != null) {
+            SecondaryButton(
+                text = secondaryActionLabel,
+                onClick = onSecondaryAction,
+                icon = secondaryActionIcon,
                 modifier = Modifier.widthIn(max = 280.dp),
             )
         }

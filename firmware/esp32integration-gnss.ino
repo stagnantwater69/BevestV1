@@ -1963,8 +1963,7 @@ void checkVitalEmergency() {
 
   if (vitalAlert) {
     lastVitalAlertMs = now;
-    Serial.printf("\n[VITAL ALERT] 🚨 CRITICAL VITALS: %s- Activating Alarm!\n", alertMsg.c_str());
-    startEmergencyAlarm(5000);
+    Serial.printf("\n[VITAL ALERT] 🚨 CRITICAL VITALS: %s- Pushing alert to cloud (buzzer silent).\n", alertMsg.c_str());
     pendingImmediatePush = true;
   }
 }

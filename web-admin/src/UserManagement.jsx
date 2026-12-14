@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { 
   FiPlus, FiEdit2, FiSlash, FiChevronLeft, FiChevronRight, 
   FiCheckCircle, FiLock, FiRefreshCw, FiSearch, FiX, FiUserCheck, FiUserX,
-  FiUser, FiMail, FiPhone, FiAlertCircle, FiTrash2
+  FiUser, FiMail, FiPhone, FiAlertCircle, FiTrash2, FiMoreVertical
 } from 'react-icons/fi';
 import { createUserWithEmailAndPassword, signInWithEmailAndPassword, updatePassword, sendPasswordResetEmail } from 'firebase/auth';
 import { doc, setDoc, updateDoc, deleteDoc, collection, getDocs, query, where } from 'firebase/firestore';
@@ -18,6 +18,39 @@ const UserManagement = ({ user }) => {
   const adminOrgName = user?.profile?.organizationName || user?.profile?.company || user?.profile?.companyName || '';
   const [showAddModal, setShowAddModal] = useState(false);
   const [accountStatusTab, setAccountStatusTab] = useState('active'); // 'active' | 'disabled'
+  const [actionMenu, setActionMenu] = useState(null); // { user, top, right }
+
+  useEffect(() => {
+    if (!actionMenu) return undefined;
+    const close = () => setActionMenu(null);
+    const onKeyDown = (e) => { if (e.key === 'Escape') close(); };
+    window.addEventListener('click', close);
+    window.addEventListener('resize', close);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('resize', close);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [actionMenu]);
+
+  const handleToggleActionMenu = (e, targetUser) => {
+    e.stopPropagation();
+    if (actionMenu && actionMenu.user.id === targetUser.id) {
+      setActionMenu(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const menuHeight = 96;
+    const openUp = window.innerHeight - rect.bottom < menuHeight + 16;
+    setActionMenu({
+      user: targetUser,
+      top: openUp ? Math.max(8, rect.top - menuHeight - 6) : rect.bottom + 6,
+      right: Math.max(8, window.innerWidth - rect.right),
+    });
+  };
 
   // Add Contractor form state - NO subscription fields (admin only provisions account credentials)
   const [formData, setFormData] = useState({
@@ -555,17 +588,17 @@ const UserManagement = ({ user }) => {
 
         {/* Users Table */}
         <div className="table-responsive-wrapper" style={{ overflowX: 'auto', width: '100%' }}>
-          <table className="um-table" style={{ minWidth: '850px' }}>
+          <table className="um-table">
             <thead>
               <tr>
-                <th onClick={() => setSortOrder(sortOrder === 'asc' ? 'desc' : 'asc')} style={{ cursor: 'pointer', userSelect: 'none', width: '28%' }}>
+                <th className="um-col-name" onClick={() => setSortOrder(sortOrder === 'asc' ? 'desc' : 'asc')} style={{ cursor: 'pointer', userSelect: 'none' }}>
                   NAME {sortOrder === 'asc' ? '↑' : '↓'}
                 </th>
-                <th style={{ width: '14%' }}>ROLE</th>
-                <th style={{ width: '20%' }}>SUBSCRIPTION</th>
-                <th style={{ width: '14%' }}>STATUS</th>
-                <th style={{ width: '14%' }}>PHONE</th>
-                <th className="align-right" style={{ width: '10%' }}>ACTIONS</th>
+                <th className="um-col-role">ROLE</th>
+                <th className="um-col-sub">SUBSCRIPTION</th>
+                <th className="um-col-status">STATUS</th>
+                <th className="um-col-phone">PHONE</th>
+                <th className="um-col-actions align-right">ACTIONS</th>
               </tr>
             </thead>
             <tbody>
@@ -645,12 +678,12 @@ const UserManagement = ({ user }) => {
                         </div>
                       </td>
                       <td>
-                        <span style={{ fontSize: '0.85rem', color: '#475569' }}>
+                        <span className="um-phone-text">
                           {formatPhoneWithCountryCode(user.phone) || '--'}
                         </span>
                       </td>
                       <td className="align-right">
-                        <div className="action-buttons">
+                        <div className="action-buttons um-actions-desktop">
                           {/* Edit user details button */}
                           <button 
                             className="action-btn" 
@@ -660,27 +693,6 @@ const UserManagement = ({ user }) => {
                             <FiEdit2 />
                           </button>
 
-                          {/* Disable / Enable Button */}
-                          {isAccountDisabled ? (
-                            <button 
-                              className="action-btn" 
-                              title="Re-enable Account" 
-                              onClick={() => handleEnableUser(user)}
-                              style={{ color: '#16a34a' }}
-                            >
-                              <FiCheckCircle />
-                            </button>
-                          ) : (
-                            <button 
-                              className="action-btn" 
-                              title="Disable Account" 
-                              onClick={() => setDisablingUser(user)}
-                              style={{ color: '#d97706' }}
-                            >
-                              <FiSlash />
-                            </button>
-                          )}
-
                           {/* Delete Account Button */}
                           <button 
                             className="action-btn" 
@@ -689,6 +701,19 @@ const UserManagement = ({ user }) => {
                             style={{ color: '#dc2626' }}
                           >
                             <FiTrash2 />
+                          </button>
+                        </div>
+
+                        <div className="action-buttons um-actions-compact">
+                          <button
+                            type="button"
+                            className="action-btn"
+                            title="Actions"
+                            aria-label="User actions"
+                            aria-expanded={actionMenu?.user?.id === user.id}
+                            onClick={(e) => handleToggleActionMenu(e, user)}
+                          >
+                            <FiMoreVertical />
                           </button>
                         </div>
                       </td>
@@ -712,6 +737,38 @@ const UserManagement = ({ user }) => {
           </div>
         </div>
       </div>
+
+      {/* Compact 3-Dots Row Action Menu (for minimized / narrow windows) */}
+      {actionMenu && (
+        <div
+          className="um-action-dropdown"
+          style={{ top: `${actionMenu.top}px`, right: `${actionMenu.right}px` }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="um-action-dropdown-item"
+            onClick={() => {
+              const target = actionMenu.user;
+              setActionMenu(null);
+              handleOpenEditUser(target);
+            }}
+          >
+            <FiEdit2 /> Edit Profile
+          </button>
+          <button
+            type="button"
+            className="um-action-dropdown-item um-action-dropdown-danger"
+            onClick={() => {
+              const target = actionMenu.user;
+              setActionMenu(null);
+              setDeletingUser(target);
+            }}
+          >
+            <FiTrash2 /> Delete Account
+          </button>
+        </div>
+      )}
 
       {/* Edit User Profile Details Modal */}
       {editingUser && (
@@ -838,6 +895,67 @@ const UserManagement = ({ user }) => {
                   </button>
                 </div>
               </div>
+
+              {/* Account Status Control (Disable / Re-enable moved inside Edit Profile Modal) */}
+              {(() => {
+                const isEditDisabled = editingUser.active === false || editingUser.status === 'Disabled';
+                return (
+                  <div
+                    style={{
+                      marginTop: '0.25rem',
+                      padding: '0.85rem 1rem',
+                      borderRadius: '10px',
+                      border: `1px solid ${isEditDisabled ? '#bbf7d0' : '#fed7aa'}`,
+                      backgroundColor: isEditDisabled ? '#f0fdf4' : '#fffbeb',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '0.75rem',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ fontSize: '0.75rem', fontWeight: 700, color: '#0f172a', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                        Account Access
+                      </div>
+                      <div style={{ fontSize: '0.78rem', color: '#64748b', marginTop: '2px' }}>
+                        {isEditDisabled
+                          ? 'This account is currently disabled and blocked from signing in.'
+                          : 'Disable sign-in access while keeping all records in the database.'}
+                      </div>
+                    </div>
+                    {isEditDisabled ? (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={savingEdit}
+                        onClick={() => {
+                          const target = editingUser;
+                          setEditingUser(null);
+                          handleEnableUser(target);
+                        }}
+                        style={{ color: '#16a34a', borderColor: '#86efac', backgroundColor: '#ffffff', display: 'inline-flex', alignItems: 'center', gap: '0.4rem', whiteSpace: 'nowrap' }}
+                      >
+                        <FiCheckCircle /> Re-enable Account
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        disabled={savingEdit}
+                        onClick={() => {
+                          const target = editingUser;
+                          setEditingUser(null);
+                          setDisablingUser(target);
+                        }}
+                        style={{ color: '#d97706', borderColor: '#fcd34d', backgroundColor: '#ffffff', display: 'inline-flex', alignItems: 'center', gap: '0.4rem', whiteSpace: 'nowrap' }}
+                      >
+                        <FiSlash /> Disable Account
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="modal-actions">

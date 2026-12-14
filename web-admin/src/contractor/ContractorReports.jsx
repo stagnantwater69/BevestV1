@@ -130,6 +130,10 @@ const exportReportPdf = (report, incidents, nameById, floorById, contractorName)
       .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:24px 0}
       .tile{border:1px solid #e2e8f0;border-radius:10px;padding:14px}
       .tile b{display:block;font-size:22px;margin-bottom:4px}
+      .severity-tile{display:flex;flex-direction:column;justify-content:center;gap:4px}
+      .sev-row{display:flex;align-items:baseline;gap:6px;font-size:13px;line-height:1.35}
+      .sev-count{font-weight:700;font-size:15px;min-width:16px;color:#0f172a}
+      .sev-label{color:#475569;font-weight:500}
       table{width:100%;border-collapse:collapse;font-size:12px;margin-top:12px}
       th,td{border-bottom:1px solid #e2e8f0;padding:8px;text-align:left}
       th{background:#f8fafc;text-transform:uppercase;font-size:10px;letter-spacing:.05em;color:#64748b}
@@ -141,7 +145,11 @@ const exportReportPdf = (report, incidents, nameById, floorById, contractorName)
       <div class="tile"><b>${report.safetyPercentage}%</b><span class="muted">Safety score</span></div>
       <div class="tile"><b>${report.activeWorkers}</b><span class="muted">Active workers</span></div>
       <div class="tile"><b>${report.totalIncidents}</b><span class="muted">Incidents</span></div>
-      <div class="tile"><b>${report.warningCount} / ${report.dangerCount} / ${report.emergencyCount}</b><span class="muted">Warning / Danger / Emergency</span></div>
+      <div class="tile severity-tile">
+        <div class="sev-row"><span class="sev-count">${report.warningCount}</span><span class="sev-label">Warning</span></div>
+        <div class="sev-row"><span class="sev-count">${report.dangerCount}</span><span class="sev-label">Danger</span></div>
+        <div class="sev-row"><span class="sev-count">${report.emergencyCount}</span><span class="sev-label">Emergency</span></div>
+      </div>
     </div>
     <h3>Incidents this month</h3>
     ${incidents.length ? `<table><thead><tr><th>Date</th><th>Type</th><th>Severity</th><th>Worker</th><th>Floor</th><th>Resolution Notes</th></tr></thead><tbody>${rows}</tbody></table>`

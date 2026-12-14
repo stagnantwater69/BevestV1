@@ -990,13 +990,14 @@ body {
 
 .um-table {
   width: 100%;
+  min-width: 880px;
   border-collapse: collapse;
-  table-layout: fixed;
+  table-layout: auto;
 }
 
 .um-table th {
   text-align: left;
-  padding: 1rem 1.5rem;
+  padding: 1rem 1.25rem;
   font-size: 0.7rem;
   font-weight: 700;
   color: var(--text-muted);
@@ -1004,12 +1005,58 @@ body {
   letter-spacing: 0.05em;
   border-bottom: 1px solid var(--border-color);
   background-color: #f8fafc;
+  white-space: nowrap;
 }
 
 .um-table td {
-  padding: 1rem 1.5rem;
+  padding: 1rem 1.25rem;
   border-bottom: 1px solid var(--border-color);
   vertical-align: middle;
+}
+
+.um-table th.um-col-name,
+.um-table td:nth-child(1) {
+  min-width: 230px;
+  max-width: 300px;
+}
+
+.um-table th.um-col-role,
+.um-table td:nth-child(2) {
+  min-width: 130px;
+  white-space: nowrap;
+}
+
+.um-table th.um-col-sub,
+.um-table td:nth-child(3) {
+  min-width: 155px;
+  white-space: nowrap;
+}
+
+.um-table th.um-col-status,
+.um-table td:nth-child(4) {
+  min-width: 115px;
+  white-space: nowrap;
+}
+
+.um-table th.um-col-phone,
+.um-table td:nth-child(5) {
+  min-width: 160px;
+  white-space: nowrap;
+}
+
+.um-table th.um-col-actions,
+.um-table td:nth-child(6) {
+  min-width: 96px;
+  white-space: nowrap;
+}
+
+.um-phone-text {
+  display: block;
+  font-size: 0.85rem;
+  color: #475569;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .align-right {
@@ -1019,12 +1066,18 @@ body {
 .user-cell {
   display: flex;
   align-items: center;
-  gap: 1rem;
+  gap: 0.875rem;
+  min-width: 0;
 }
 
 .user-avatar {
   width: 40px;
   height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  aspect-ratio: 1 / 1;
+  flex-shrink: 0;
+  box-sizing: border-box;
   background-color: #ffedd5;
   color: #ea580c;
   border-radius: 8px;
@@ -1033,17 +1086,29 @@ body {
   justify-content: center;
   font-weight: 700;
   font-size: 0.875rem;
+  line-height: 1;
 }
 
 .user-info {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  flex: 1;
 }
 
 .user-name {
   font-weight: 600;
   color: var(--text-main);
   font-size: 0.875rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.user-info > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .user-uid {
@@ -1053,12 +1118,15 @@ body {
 }
 
 .badge.role-badge {
+  display: inline-flex;
+  align-items: center;
   background-color: #ffedd5;
   color: #ea580c;
   font-weight: 600;
   padding: 0.35rem 0.75rem;
   border-radius: 999px;
   font-size: 0.7rem;
+  white-space: nowrap;
 }
 
 .status-indicator {
@@ -1073,6 +1141,7 @@ body {
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
+  white-space: nowrap;
 }
 
 .status-dot {
@@ -1103,6 +1172,77 @@ body {
   align-items: center;
   justify-content: flex-end;
   gap: 0.5rem;
+}
+
+.um-actions-compact {
+  display: none;
+}
+
+.um-action-dropdown {
+  position: fixed;
+  z-index: 12000;
+  min-width: 168px;
+  background: #ffffff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 0.35rem;
+  box-shadow: 0 12px 28px rgba(15, 23, 42, 0.16);
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.um-action-dropdown-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.55rem 0.75rem;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: #1e293b;
+  font-size: 0.84rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.15s ease;
+}
+
+.um-action-dropdown-item:hover {
+  background-color: #f8fafc;
+}
+
+.um-action-dropdown-danger {
+  color: #dc2626;
+}
+
+.um-action-dropdown-danger:hover {
+  background-color: #fef2f2;
+}
+
+@media (max-width: 1200px) {
+  .um-table {
+    min-width: 820px;
+  }
+
+  .um-table th,
+  .um-table td {
+    padding: 0.85rem 0.9rem;
+  }
+
+  .um-table th.um-col-actions,
+  .um-table td:nth-child(6) {
+    min-width: 72px;
+  }
+
+  .um-actions-desktop {
+    display: none;
+  }
+
+  .um-actions-compact {
+    display: flex;
+  }
 }
 
 .action-btn {
@@ -2470,6 +2610,7 @@ body {
   width: fit-content;
   text-transform: uppercase;
   letter-spacing: 0.04em;
+  white-space: nowrap;
 }
 
 .table-plan-badge.plan-standard {
