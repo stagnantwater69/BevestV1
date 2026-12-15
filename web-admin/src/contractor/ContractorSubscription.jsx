@@ -12,12 +12,14 @@ import {
   formatDisplayDate, 
   calculateRenewalDate, 
   getContractorSubscription,
-  calculateCustomPricing 
+  calculateCustomPricing,
+  useSubscriptionPlans
 } from '../subscriptionPlans';
 import { logActivity } from '../activityLogger';
 import { PageHeader } from './ui';
 
 const ContractorSubscription = ({ user, profile, data }) => {
+  const { plans: activePlans, vestRate } = useSubscriptionPlans();
   const [billingCycle, setBillingCycle] = useState('monthly'); // 'monthly' | 'annual'
   const [selectedPlanModal, setSelectedPlanModal] = useState(null);
   const [showCustomModal, setShowCustomModal] = useState(false);
@@ -26,7 +28,7 @@ const ContractorSubscription = ({ user, profile, data }) => {
   const [toastMsg, setToastMsg] = useState('');
 
   const contractorId = profile?.contractorId || user?.uid;
-  const subscription = getContractorSubscription(profile || user?.profile || {});
+  const subscription = getContractorSubscription(profile || user?.profile || {}, activePlans);
 
   // Custom Tier state for > 125 vests and customizable SSOs
   const [customVests, setCustomVests] = useState(
@@ -61,7 +63,49 @@ const ContractorSubscription = ({ user, profile, data }) => {
 
   const isCurrent = (planId) => subscription.hasPlan && subscription.planId === planId;
 
+  // Determine whether the current subscription has already ended
+  const renewDateMs = (() => {
+    const r = subscription.renewDate;
+    if (!r) return 0;
+    if (typeof r.toDate === 'function') return r.toDate().getTime();
+    if (typeof r.toMillis === 'function') return r.toMillis();
+    if (r instanceof Date) return r.getTime();
+    if (typeof r === 'number') return r;
+    if (typeof r.seconds === 'number') return r.seconds * 1000;
+    const parsed = Date.parse(r);
+    return Number.isNaN(parsed) ? 0 : parsed;
+  })();
+
+  const isSubscriptionEnded = !subscription.hasPlan
+    || String(subscription.status || '').toLowerCase() === 'expired'
+    || (renewDateMs > 0 && Date.now() >= renewDateMs);
+
+  const currentEndDateLabel = formatDisplayDate(subscription.renewDate);
+
+  const TIER_RANK = { NONE: 0, BUSINESS: 1, ENTERPRISE: 2, CUSTOM: 3 };
+  const isDowngrade = (targetPlanId) => {
+    if (!subscription.hasPlan) return false;
+    return (TIER_RANK[targetPlanId] || 0) < (TIER_RANK[subscription.planId] || 0);
+  };
+  const isUpgradeFromBusiness = (targetPlanId) => (
+    subscription.hasPlan
+    && subscription.planId === 'BUSINESS'
+    && (TIER_RANK[targetPlanId] || 0) > TIER_RANK.BUSINESS
+  );
+  const canSelectTargetTier = (targetPlanId) => (
+    isSubscriptionEnded || isUpgradeFromBusiness(targetPlanId)
+  );
+  const canChangeTier = isSubscriptionEnded;
+
   const handleSelectPlan = (plan) => {
+    if (!canSelectTargetTier(plan.id)) {
+      alert(
+        isDowngrade(plan.id)
+          ? `You cannot downgrade from ${subscription.planName} to ${plan.name} while your current subscription is still active. You can change your subscription tier after your current subscription ends on ${currentEndDateLabel}.`
+          : `You can only change your subscription tier after your current subscription ends on ${currentEndDateLabel}.`
+      );
+      return;
+    }
     if (plan.id === 'CUSTOM') {
       setShowCustomModal(true);
       return;
@@ -74,6 +118,11 @@ const ContractorSubscription = ({ user, profile, data }) => {
 
   const handleConfirmUpgrade = async () => {
     if (!selectedPlanModal || !contractorId) return;
+    if (!canSelectTargetTier(selectedPlanModal.id)) {
+      alert(`You can only change your subscription tier after your current subscription ends on ${currentEndDateLabel}.`);
+      setSelectedPlanModal(null);
+      return;
+    }
     setUpdating(true);
     try {
       const now = new Date();
@@ -113,11 +162,17 @@ const ContractorSubscription = ({ user, profile, data }) => {
 
   const handleConfirmCustomPlan = async () => {
     if (!contractorId) return;
+    if (!canSelectTargetTier('CUSTOM')) {
+      alert(`You can only change your subscription tier after your current subscription ends on ${currentEndDateLabel}.`);
+      setShowCustomModal(false);
+      return;
+    }
     const vestCount = parseInt(customVests, 10);
     const ssoAllowance = parseInt(customSsos, 10);
 
-    if (isNaN(vestCount) || vestCount <= 125) {
-      alert('Custom tier calculation is specifically for deployments of more than 125 vests (minimum 126 vests). For up to 100 vests, please choose the Business or Enterprise tiers.');
+    const minCustom = activePlans.CUSTOM?.minVests || 125;
+    if (isNaN(vestCount) || vestCount <= minCustom) {
+      alert(`Custom tier calculation is specifically for deployments of more than ${minCustom} vests (minimum ${minCustom + 1} vests). For up to ${activePlans.ENTERPRISE?.vests || 100} vests, please choose the Business or Enterprise tiers.`);
       return;
     }
     if (isNaN(ssoAllowance) || ssoAllowance <= 0) {
@@ -125,7 +180,7 @@ const ContractorSubscription = ({ user, profile, data }) => {
       return;
     }
 
-    const pricing = calculateCustomPricing(vestCount, 10);
+    const pricing = calculateCustomPricing(vestCount, activePlans.CUSTOM?.discountPercent ?? 10, vestRate);
     setUpdating(true);
     try {
       const now = new Date();
@@ -135,14 +190,14 @@ const ContractorSubscription = ({ user, profile, data }) => {
       await updateDoc(userRef, {
         subscription: {
           planId: 'CUSTOM',
-          planName: 'Custom',
+          planName: activePlans.CUSTOM?.name || 'Custom',
           billingCycle: customBillingCycle,
           vestLimit: vestCount,
           ssoLimit: ssoAllowance,
-          storageGb: 100,
+          storageGb: activePlans.CUSTOM?.storageGb || 100,
           monthlyPrice: pricing.monthlyPrice,
           annualPrice: pricing.annualPrice,
-          discountPercent: 10,
+          discountPercent: activePlans.CUSTOM?.discountPercent ?? 10,
           assignedAt: now,
           renewDate: renew,
           status: 'Active'
@@ -356,6 +411,37 @@ const ContractorSubscription = ({ user, profile, data }) => {
           </div>
         </div>
 
+        {!canChangeTier && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '0.75rem',
+              padding: '0.9rem 1.15rem',
+              marginBottom: '1.25rem',
+              borderRadius: '10px',
+              backgroundColor: '#fffbeb',
+              border: '1px solid #fde68a',
+              color: '#92400e',
+              fontSize: '0.86rem',
+              lineHeight: 1.5,
+            }}
+          >
+            <FiClock style={{ fontSize: '1.25rem', flexShrink: 0, color: '#d97706' }} />
+            <span>
+              {subscription.planId === 'BUSINESS' ? (
+                <>
+                  <strong>Active Business Plan:</strong> You can upgrade to the <strong>Enterprise</strong> or <strong>Custom (Scale)</strong> tier at any time. Other changes to your Business Plan are available after your current period ends on <strong>{currentEndDateLabel}</strong>.
+                </>
+              ) : (
+                <>
+                  <strong>Subscription tier locked until current period ends:</strong> You can only change or downgrade your subscription tier after your current <strong>{subscription.planName} Plan</strong> ends on <strong>{currentEndDateLabel}</strong>.
+                </>
+              )}
+            </span>
+          </div>
+        )}
+
         {/* 3 Cards Grid - Business, Enterprise, Scale/Custom */}
         <div className="sub-cards-grid">
 
@@ -367,8 +453,8 @@ const ContractorSubscription = ({ user, profile, data }) => {
               <div className="sub-price-block">
                 <div className="sub-price-main">
                   {billingCycle === 'annual'
-                    ? formatPhp(SUBSCRIPTION_PLANS.BUSINESS.annualPrice)
-                    : formatPhp(SUBSCRIPTION_PLANS.BUSINESS.monthlyPrice)}
+                    ? formatPhp(activePlans.BUSINESS.annualPrice)
+                    : formatPhp(activePlans.BUSINESS.monthlyPrice)}
                 </div>
                 <div className="sub-price-cycle">
                   /{billingCycle === 'annual' ? 'annual' : 'monthly'}
@@ -379,7 +465,7 @@ const ContractorSubscription = ({ user, profile, data }) => {
             <hr className="sub-tier-divider" />
 
             <ul className="sub-features-list">
-              {SUBSCRIPTION_PLANS.BUSINESS.features.map((feat, idx) => (
+              {activePlans.BUSINESS.features.map((feat, idx) => (
                 <li key={idx} className="sub-feature-item">
                   <span className="sub-bullet-dot"></span>
                   <span>{feat}</span>
@@ -390,12 +476,14 @@ const ContractorSubscription = ({ user, profile, data }) => {
             <div className="sub-tier-footer">
               <button
                 type="button"
-                className={`sub-action-pill-btn ${isCurrent('BUSINESS') ? 'btn-current' : 'btn-active'}`}
-                onClick={() => handleSelectPlan(SUBSCRIPTION_PLANS.BUSINESS)}
-                disabled={isCurrent('BUSINESS') && subscription.billingCycle === billingCycle}
+                className={`sub-action-pill-btn ${(!canChangeTier || isCurrent('BUSINESS')) ? 'btn-current' : 'btn-active'}`}
+                onClick={() => handleSelectPlan(activePlans.BUSINESS)}
+                disabled={!canChangeTier || (isCurrent('BUSINESS') && subscription.billingCycle === billingCycle)}
               >
                 {isCurrent('BUSINESS') && subscription.billingCycle === billingCycle
                   ? 'Current Plan'
+                  : !canChangeTier
+                  ? (isDowngrade('BUSINESS') ? 'Downgrade Locked Until Plan Ends' : 'Locked Until Plan Ends')
                   : 'Get Business'}
               </button>
             </div>
@@ -410,14 +498,14 @@ const ContractorSubscription = ({ user, profile, data }) => {
                 {/* Strikethrough base price */}
                 <div className="sub-price-original">
                   {billingCycle === 'annual'
-                    ? formatPhp(SUBSCRIPTION_PLANS.ENTERPRISE.baseAnnualPrice)
-                    : formatPhp(SUBSCRIPTION_PLANS.ENTERPRISE.baseMonthlyPrice)}
+                    ? formatPhp(activePlans.ENTERPRISE.baseAnnualPrice)
+                    : formatPhp(activePlans.ENTERPRISE.baseMonthlyPrice)}
                 </div>
                 {/* Discounted price */}
                 <div className="sub-price-main">
                   {billingCycle === 'annual'
-                    ? formatPhp(SUBSCRIPTION_PLANS.ENTERPRISE.annualPrice)
-                    : formatPhp(SUBSCRIPTION_PLANS.ENTERPRISE.monthlyPrice)}
+                    ? formatPhp(activePlans.ENTERPRISE.annualPrice)
+                    : formatPhp(activePlans.ENTERPRISE.monthlyPrice)}
                 </div>
                 <div className="sub-price-cycle">
                   /{billingCycle === 'annual' ? 'annual' : 'monthly'}
@@ -428,7 +516,7 @@ const ContractorSubscription = ({ user, profile, data }) => {
             <hr className="sub-tier-divider" />
 
             <ul className="sub-features-list">
-              {SUBSCRIPTION_PLANS.ENTERPRISE.features.map((feat, idx) => (
+              {activePlans.ENTERPRISE.features.map((feat, idx) => (
                 <li key={idx} className="sub-feature-item">
                   <span className="sub-bullet-dot"></span>
                   <span>{feat}</span>
@@ -439,12 +527,16 @@ const ContractorSubscription = ({ user, profile, data }) => {
             <div className="sub-tier-footer">
               <button
                 type="button"
-                className={`sub-action-pill-btn ${isCurrent('ENTERPRISE') ? 'btn-current' : 'btn-active'}`}
-                onClick={() => handleSelectPlan(SUBSCRIPTION_PLANS.ENTERPRISE)}
-                disabled={isCurrent('ENTERPRISE') && subscription.billingCycle === billingCycle}
+                className={`sub-action-pill-btn ${(!canSelectTargetTier('ENTERPRISE') || isCurrent('ENTERPRISE')) ? 'btn-current' : 'btn-active'}`}
+                onClick={() => handleSelectPlan(activePlans.ENTERPRISE)}
+                disabled={!canSelectTargetTier('ENTERPRISE') || (isCurrent('ENTERPRISE') && subscription.billingCycle === billingCycle)}
               >
                 {isCurrent('ENTERPRISE') && subscription.billingCycle === billingCycle
                   ? 'Current Plan'
+                  : !canSelectTargetTier('ENTERPRISE')
+                  ? (isDowngrade('ENTERPRISE') ? 'Downgrade Locked Until Plan Ends' : 'Locked Until Plan Ends')
+                  : isUpgradeFromBusiness('ENTERPRISE')
+                  ? 'Upgrade to Enterprise'
                   : 'Get Enterprise'}
               </button>
             </div>
@@ -497,10 +589,13 @@ const ContractorSubscription = ({ user, profile, data }) => {
             <div className="sub-tier-footer">
               <button
                 type="button"
-                className={`sub-action-pill-btn ${isCurrent('CUSTOM') ? 'btn-current' : 'btn-active'}`}
-                onClick={() => setShowCustomModal(true)}
+                className={`sub-action-pill-btn ${(!canSelectTargetTier('CUSTOM') || isCurrent('CUSTOM')) ? 'btn-current' : 'btn-active'}`}
+                onClick={() => handleSelectPlan({ id: 'CUSTOM', name: 'Custom' })}
+                disabled={!canSelectTargetTier('CUSTOM')}
               >
-                {isCurrent('CUSTOM') ? 'Adjust Custom Plan' : 'Configure Custom Tier'}
+                {isCurrent('CUSTOM')
+                  ? (canChangeTier ? 'Adjust Custom Plan' : 'Current Plan')
+                  : (!canSelectTargetTier('CUSTOM') ? 'Locked Until Plan Ends' : (isUpgradeFromBusiness('CUSTOM') ? 'Upgrade to Custom Tier' : 'Configure Custom Tier'))}
               </button>
             </div>
           </div>

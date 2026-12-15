@@ -1,17 +1,32 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
-  FiCamera, FiUploadCloud, FiSearch, FiCheckCircle, FiAlertCircle, 
+  FiSearch, FiCheckCircle, FiAlertCircle, 
   FiRefreshCw, FiTrash2, FiPrinter, FiDownload, FiUser, FiShield, FiCpu, 
   FiWifi, FiWifiOff, FiX, FiEye, FiCheck, FiChevronLeft, FiChevronRight,
   FiClock, FiTag, FiMinimize2
 } from 'react-icons/fi';
 import { 
-  collection, doc, getDocs, setDoc, deleteDoc, updateDoc, onSnapshot 
+  collection, doc, getDocs, updateDoc, onSnapshot 
 } from 'firebase/firestore';
 import { db } from './firebase';
-import jsQR from 'jsqr';
 import QRCode from 'qrcode';
 import { logActivity } from './activityLogger';
+
+const getWifiSignalInfo = (rssi, isOnline) => {
+  if (!isOnline || rssi == null || rssi === 0) {
+    return { label: 'No Signal', color: '#94a3b8', bg: '#f1f5f9', isOnline: false };
+  }
+  if (rssi >= -60) {
+    return { label: 'Excellent', color: '#10b981', bg: '#ecfdf5', isOnline: true, text: `${rssi} dBm (Excellent)` };
+  }
+  if (rssi >= -72) {
+    return { label: 'Good', color: '#16a34a', bg: '#f0fdf4', isOnline: true, text: `${rssi} dBm (Good)` };
+  }
+  if (rssi >= -84) {
+    return { label: 'Fair', color: '#d97706', bg: '#fffbeb', isOnline: true, text: `${rssi} dBm (Fair)` };
+  }
+  return { label: 'Weak', color: '#dc2626', bg: '#fef2f2', isOnline: true, text: `${rssi} dBm (Weak)` };
+};
 
 const SystemManagement = ({ user }) => {
   const [vests, setVests] = useState([]);
@@ -23,24 +38,8 @@ const SystemManagement = ({ user }) => {
   const itemsPerPage = 6;
 
   // Modals state
-  const [showScannerModal, setShowScannerModal] = useState(false);
   const [showQrViewerModal, setShowQrViewerModal] = useState(null); // vest object
-
-  // Form states
-  const [scanFeedback, setScanFeedback] = useState({ type: '', message: '' });
-  const [isProcessing, setIsProcessing] = useState(false);
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState('');
-
-  // Camera scanner references
-  const videoRef = useRef(null);
-  const canvasRef = useRef(null);
-  const animationFrameId = useRef(null);
-  const streamRef = useRef(null);
-  const [cameraError, setCameraError] = useState('');
-  const [isCameraActive, setIsCameraActive] = useState(false);
-
-  // File upload input ref
-  const fileInputRef = useRef(null);
 
   // Current admin display info
   const currentAdminName = user?.profile?.firstName 
@@ -65,14 +64,26 @@ const SystemManagement = ({ user }) => {
     fetchWorkers();
   }, []);
 
-  // 2. Subscribe to Vests in real-time
+  // 2. Subscribe to Vests in real-time (Only Company Directory claimed vests)
   useEffect(() => {
     setLoading(true);
     const q = collection(db, 'vests');
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const vestList = [];
+      const currentAdminComp = (user?.companyId || user?.profile?.company || user?.profile?.companyName || '').trim().toLowerCase();
+
       snapshot.forEach((docSnap) => {
-        vestList.push({ id: docSnap.id, ...docSnap.data() });
+        const data = docSnap.data();
+        // RULE 1: Unclaimed developer inventory must NEVER appear in System Management.
+        // Only vests that have been paired/scanned and added to the company directory are shown.
+        if (!data.inCompanyDirectory) return;
+
+        // RULE 2: If the current admin belongs to a specific company, scope to this company
+        if (currentAdminComp && data.companyId) {
+          if (data.companyId.trim().toLowerCase() !== currentAdminComp) return;
+        }
+
+        vestList.push({ id: docSnap.id, ...data });
       });
       // Sort newest first by addedAt or vestId
       vestList.sort((a, b) => {
@@ -88,7 +99,7 @@ const SystemManagement = ({ user }) => {
     });
 
     return () => unsubscribe();
-  }, []);
+  }, [user]);
 
   // Generate QR code Data URL whenever QR Viewer Modal opens
   useEffect(() => {
@@ -107,207 +118,6 @@ const SystemManagement = ({ user }) => {
       setQrCodeDataUrl('');
     }
   }, [showQrViewerModal]);
-
-  // Clean parsed vest ID
-  const parseVestId = (raw) => {
-    if (!raw) return '';
-    let text = String(raw).trim();
-    // If JSON payload like {"vestId":"VEST-001"}
-    try {
-      if (text.startsWith('{') && text.endsWith('}')) {
-        const parsed = JSON.parse(text);
-        if (parsed.vestId) return String(parsed.vestId).trim().toUpperCase();
-        if (parsed.id) return String(parsed.id).trim().toUpperCase();
-      }
-    } catch (_) {}
-    // If URL payload like https://bevest.com/vest/VEST-001
-    if (text.includes('/vest/')) {
-      const parts = text.split('/vest/');
-      text = parts[parts.length - 1];
-    }
-    // Remove query params if any
-    text = text.split('?')[0].replace(/[^a-zA-Z0-9_-]/g, '');
-    return text.toUpperCase();
-  };
-
-  // Add Vest to Database & Company Directory
-  const registerScannedVest = async (rawId) => {
-    const vestId = parseVestId(rawId);
-    if (!vestId) {
-      setScanFeedback({ type: 'error', message: 'Invalid or empty Vest ID from QR Code.' });
-      return false;
-    }
-
-    setIsProcessing(true);
-    setScanFeedback({ type: '', message: '' });
-
-    try {
-      // Check if vest already exists in local state
-      const existing = vests.find(v => (v.id || v.vestId || '').toUpperCase() === vestId);
-      if (existing) {
-        const assignedWorker = existing.assignedWorkerId ? workersMap[existing.assignedWorkerId] : null;
-        const workerInfo = assignedWorker 
-          ? ` Currently assigned to ${assignedWorker.firstName} ${assignedWorker.lastName} (${assignedWorker.id}).`
-          : ' Currently available for SSO pairing.';
-        setScanFeedback({
-          type: 'warning',
-          message: `Vest "${vestId}" is already registered in the database! Status: ${existing.status || 'AVAILABLE'}.${workerInfo}`
-        });
-        setIsProcessing(false);
-        return false;
-      }
-
-      // Add to Firestore collection 'vests'
-      const now = new Date();
-      await setDoc(doc(db, 'vests', vestId), {
-        vestId: vestId,
-        status: 'AVAILABLE',
-        assignedWorkerId: null,
-        battery: 100,
-        online: false,
-        lastSeen: null,
-        openAssignmentId: null,
-        inCompanyDirectory: true,
-        addedByAdminId: user?.uid || 'admin',
-        addedByAdminEmail: currentAdminEmail,
-        addedByAdminName: currentAdminName,
-        addedAt: now
-      });
-
-      setScanFeedback({
-        type: 'success',
-        message: `✓ Success! Vest "${vestId}" has been added to the company directory by ${currentAdminName}. SSOs can now assign this vest to workers on site.`
-      });
-      logActivity(`Registered new vest: ${vestId}`, currentAdminEmail);
-      setIsProcessing(false);
-      return true;
-    } catch (err) {
-      console.error('Error registering vest:', err);
-      setScanFeedback({
-        type: 'error',
-        message: `Failed to add vest: ${err.message}`
-      });
-      setIsProcessing(false);
-      return false;
-    }
-  };
-
-  // Start Live Camera QR Scanner
-  const startCamera = async () => {
-    setCameraError('');
-    setIsCameraActive(true);
-    setScanFeedback({ type: '', message: '' });
-
-    try {
-      const constraints = {
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
-          height: { ideal: 720 }
-        }
-      };
-
-      const stream = await navigator.mediaDevices.getUserMedia(constraints);
-      streamRef.current = stream;
-
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        videoRef.current.setAttribute('playsinline', 'true');
-        await videoRef.current.play();
-        scanFrame();
-      }
-    } catch (err) {
-      console.error('Camera access error:', err);
-      setCameraError('Unable to access camera. Please allow camera permissions or upload a QR image.');
-      setIsCameraActive(false);
-    }
-  };
-
-  // Stop Camera
-  const stopCamera = () => {
-    if (animationFrameId.current) {
-      cancelAnimationFrame(animationFrameId.current);
-      animationFrameId.current = null;
-    }
-    if (streamRef.current) {
-      streamRef.current.getTracks().forEach(track => track.stop());
-      streamRef.current = null;
-    }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-    setIsCameraActive(false);
-  };
-
-  // Scan Video Frame in a Loop
-  const scanFrame = () => {
-    if (!videoRef.current || videoRef.current.readyState !== videoRef.current.HAVE_ENOUGH_DATA) {
-      animationFrameId.current = requestAnimationFrame(scanFrame);
-      return;
-    }
-
-    const video = videoRef.current;
-    const canvas = canvasRef.current || document.createElement('canvas');
-    canvas.width = video.videoWidth;
-    canvas.height = video.videoHeight;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-
-    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    const code = jsQR(imageData.data, imageData.width, imageData.height, {
-      inversionAttempts: 'dontInvert',
-    });
-
-    if (code && code.data) {
-      stopCamera();
-      registerScannedVest(code.data);
-      return;
-    }
-
-    animationFrameId.current = requestAnimationFrame(scanFrame);
-  };
-
-  // Handle Upload QR Code Image
-  const handleImageUpload = (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    setScanFeedback({ type: '', message: '' });
-    setIsProcessing(true);
-
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const img = new Image();
-      img.onload = () => {
-        const canvas = document.createElement('canvas');
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, img.width, img.height);
-
-        const imageData = ctx.getImageData(0, 0, img.width, img.height);
-        const code = jsQR(imageData.data, imageData.width, imageData.height);
-
-        if (code && code.data) {
-          registerScannedVest(code.data);
-        } else {
-          setScanFeedback({
-            type: 'error',
-            message: 'No readable QR code found in the uploaded image. Please make sure the code is sharp and not glare-obscured.'
-          });
-          setIsProcessing(false);
-        }
-      };
-      img.onerror = () => {
-        setScanFeedback({ type: 'error', message: 'Failed to process image file.' });
-        setIsProcessing(false);
-      };
-      img.src = event.target.result;
-    };
-    reader.readAsDataURL(file);
-    // Reset file input so user can pick the same file again if desired
-    e.target.value = '';
-  };
 
   // Force Unassign Vest from Worker (Admin Override)
   const handleUnassignVest = async (vest) => {
@@ -336,31 +146,35 @@ const SystemManagement = ({ user }) => {
     }
   };
 
-  // Delete Vest from Company Directory
+  // Remove Vest from Company Directory (safely detaches without destroying the hardware record)
   const handleDeleteVest = async (vest) => {
-    const confirm = window.confirm(`Permanently remove Vest ${vest.id} from the company directory? This action cannot be undone.`);
+    const confirm = window.confirm(`Remove Vest ${vest.id} from your company directory?\n\nThe vest will be detached from your company and returned to unassigned inventory. It can be re-paired anytime.`);
     if (!confirm) return;
 
     try {
-      await deleteDoc(doc(db, 'vests', vest.id));
+      await updateDoc(doc(db, 'vests', vest.id), {
+        inCompanyDirectory: false,
+        companyId: null,
+        siteId: null,
+        addedByAdminId: null,
+        addedByAdminEmail: null,
+        addedByAdminName: null,
+        addedBySsoUid: null,
+        status: 'AVAILABLE',
+        assignedWorkerId: null,
+        removedFromDirectoryAt: new Date()
+      });
       if (vest.assignedWorkerId) {
         await updateDoc(doc(db, 'workers', vest.assignedWorkerId), {
           assignedVestId: null
         });
       }
       logActivity(`Removed vest: ${vest.id} from directory`, currentAdminEmail);
-      alert(`Vest ${vest.id} removed from company directory.`);
+      alert(`Vest ${vest.id} has been removed from your company directory.`);
     } catch (err) {
-      console.error('Error deleting vest:', err);
+      console.error('Error removing vest:', err);
       alert('Could not remove vest: ' + err.message);
     }
-  };
-
-  // Close scanner modal and cleanup camera
-  const closeScannerModal = () => {
-    stopCamera();
-    setShowScannerModal(false);
-    setScanFeedback({ type: '', message: '' });
   };
 
   // Filtered vests
@@ -400,34 +214,8 @@ const SystemManagement = ({ user }) => {
             System Management
           </h1>
           <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem' }}>
-            Hardware Provisioning Directory: Scan or upload Vest QR codes to register safety vests for SSO worker pairing.
+            Hardware Provisioning Directory: Real-time oversight of smart safety vests, worker assignments, and hardware connectivity.
           </p>
-        </div>
-
-        {/* Action Buttons for QR Scanning and Adding */}
-        <div style={{ display: 'flex', gap: '0.75rem', flexWrap: 'wrap' }}>
-          <button 
-            className="btn-primary" 
-            onClick={() => { setShowScannerModal(true); startCamera(); }}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}
-          >
-            <FiCamera style={{ fontSize: '1.15rem' }} /> Scan QR Code
-          </button>
-
-          <button 
-            className="btn-secondary" 
-            onClick={() => fileInputRef.current?.click()}
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '0.5rem' }}
-          >
-            <FiUploadCloud style={{ fontSize: '1.15rem' }} /> Upload QR Image
-          </button>
-          <input 
-            type="file" 
-            ref={fileInputRef} 
-            onChange={handleImageUpload} 
-            accept="image/*" 
-            style={{ display: 'none' }} 
-          />
         </div>
       </div>
 
@@ -534,15 +322,8 @@ const SystemManagement = ({ user }) => {
                       </div>
                       <h4 style={{ fontSize: '1.1rem', color: '#0f172a' }}>No safety vests found</h4>
                       <p style={{ color: '#64748b', fontSize: '0.875rem', maxWidth: '400px' }}>
-                        Scan or upload a vest QR code above to register your first hardware vest to the company directory.
+                        No safety vests found in the company directory. Vests are provisioned in the hardware catalog and deployed by Site Safety Officers.
                       </p>
-                      <button 
-                        className="btn-primary" 
-                        onClick={() => { setShowScannerModal(true); startCamera(); }}
-                        style={{ marginTop: '0.5rem' }}
-                      >
-                        <FiCamera style={{ marginRight: '0.4rem' }} /> Scan Vest QR Code
-                      </button>
                     </div>
                   </td>
                 </tr>
@@ -550,7 +331,9 @@ const SystemManagement = ({ user }) => {
                 paginatedVests.map((vest) => {
                   const worker = vest.assignedWorkerId ? workersMap[vest.assignedWorkerId] : null;
                   const isAssigned = Boolean(vest.assignedWorkerId);
-                  const isOnline = vest.online === true || vest.online === 'true';
+                  const lastSeenMs = vest.lastSeen?.toDate ? vest.lastSeen.toDate().getTime() : (typeof vest.lastSeen === 'number' ? vest.lastSeen : 0);
+                  const isRecent = lastSeenMs > 0 && (Date.now() - lastSeenMs < 45000);
+                  const isOnline = (vest.online === true || vest.online === 'true') && (lastSeenMs === 0 || isRecent);
 
                   return (
                     <tr key={vest.id}>
@@ -592,9 +375,39 @@ const SystemManagement = ({ user }) => {
                                 <FiEye style={{ fontSize: '0.9rem' }} />
                               </button>
                             </div>
-                            <span style={{ fontSize: '0.75rem', color: '#64748b' }}>
-                              Battery: {vest.battery != null ? `${vest.battery}%` : '100%'}
-                            </span>
+                            {(vest.serialNumber || vest.esp32Serial) && (
+                              <div style={{ fontSize: '0.75rem', color: '#ea580c', fontWeight: 700, fontFamily: 'monospace' }}>
+                                ESP32: {vest.serialNumber || vest.esp32Serial}
+                              </div>
+                            )}
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: '2px', flexWrap: 'wrap' }}>
+                              <span style={{ fontSize: '0.75rem', color: '#64748b' }}>
+                                Battery: {vest.battery != null ? `${vest.battery}%` : '100%'}
+                              </span>
+                              {(() => {
+                                const isOnline = vest.online === true || vest.status === 'AVAILABLE' || vest.status === 'ACTIVE';
+                                const wifi = getWifiSignalInfo(vest.wifiRssi ?? vest.rssi, isOnline);
+                                return (
+                                  <span
+                                    title={isOnline && (vest.wifiRssi != null || vest.rssi != null) ? `Wi-Fi Signal: ${wifi.text}` : 'Wi-Fi: Disconnected'}
+                                    style={{
+                                      display: 'inline-flex',
+                                      alignItems: 'center',
+                                      gap: '3px',
+                                      fontSize: '0.7rem',
+                                      fontWeight: 600,
+                                      padding: '1px 6px',
+                                      borderRadius: '4px',
+                                      backgroundColor: wifi.bg,
+                                      color: wifi.color,
+                                    }}
+                                  >
+                                    {wifi.isOnline ? <FiWifi style={{ fontSize: '0.75rem' }} /> : <FiWifiOff style={{ fontSize: '0.75rem' }} />}
+                                    {wifi.isOnline && (vest.wifiRssi != null || vest.rssi != null) ? `${vest.wifiRssi ?? vest.rssi} dBm` : wifi.label}
+                                  </span>
+                                );
+                              })()}
+                            </div>
                           </div>
                         </div>
                       </td>
@@ -709,91 +522,6 @@ const SystemManagement = ({ user }) => {
         </div>
       </div>
 
-      {/* ----------------- CAMERA SCANNER MODAL ----------------- */}
-      {showScannerModal && (
-        <div className="modal-overlay modal-backdrop" onClick={closeScannerModal}>
-          <div className="modal-content modal-popup" onClick={e => e.stopPropagation()} style={{ maxWidth: '480px', padding: '2rem' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <FiCamera style={{ color: 'var(--primary-color)', fontSize: '1.25rem' }} />
-                <h3 style={{ fontSize: '1.25rem', fontWeight: 700, color: '#0f172a', margin: 0 }}>Scan Vest QR Code</h3>
-              </div>
-              <button 
-                type="button" 
-                onClick={closeScannerModal}
-                style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '1.35rem', color: '#94a3b8', padding: '0.2rem', display: 'flex', alignItems: 'center' }}
-                title="Close"
-              >
-                <FiX />
-              </button>
-            </div>
-
-            <p style={{ color: 'var(--text-muted)', fontSize: '0.875rem', margin: '0 0 1.25rem 0', lineHeight: 1.5 }}>
-              Point the camera at the QR code printed on the BeVest safety vest to automatically register it into the company directory.
-            </p>
-
-            {/* Video Viewfinder */}
-            <div className="qr-scanner-viewfinder-box" style={{ position: 'relative', width: '100%', height: '260px', backgroundColor: '#000', borderRadius: '12px', overflow: 'hidden', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-              {cameraError ? (
-                <div style={{ padding: '1rem', color: '#f87171', textAlign: 'center', fontSize: '0.85rem' }}>
-                  <FiAlertCircle style={{ fontSize: '1.5rem', marginBottom: '0.5rem' }} /><br />
-                  {cameraError}
-                </div>
-              ) : (
-                <>
-                  <video 
-                    ref={videoRef} 
-                    style={{ width: '100%', height: '100%', objectFit: 'cover' }} 
-                  />
-                  {/* Scanner overlay target frame */}
-                  <div className="scanner-target-frame" style={{ position: 'absolute', width: '180px', height: '180px', border: '2px solid rgba(249, 115, 22, 0.8)', borderRadius: '16px', boxShadow: '0 0 0 9999px rgba(0, 0, 0, 0.45)', pointerEvents: 'none' }}>
-                    <div className="scanner-laser-line" style={{ position: 'absolute', width: '100%', height: '2px', backgroundColor: '#f97316', boxShadow: '0 0 8px #f97316', animation: 'scanAnimation 2s infinite ease-in-out' }} />
-                  </div>
-                </>
-              )}
-            </div>
-
-            {/* Feedback message */}
-            {scanFeedback.message && (
-              <div 
-                style={{ 
-                  marginTop: '1rem', 
-                  padding: '0.75rem 1rem', 
-                  borderRadius: '8px', 
-                  fontSize: '0.85rem',
-                  lineHeight: 1.45,
-                  backgroundColor: scanFeedback.type === 'success' ? '#ecfdf5' : scanFeedback.type === 'warning' ? '#fffbeb' : '#fef2f2',
-                  color: scanFeedback.type === 'success' ? '#065f46' : scanFeedback.type === 'warning' ? '#92400e' : '#991b1b',
-                  border: `1px solid ${scanFeedback.type === 'success' ? '#a7f3d0' : scanFeedback.type === 'warning' ? '#fde68a' : '#fecaca'}`
-                }}
-              >
-                {scanFeedback.message}
-              </div>
-            )}
-
-            {/* Action Buttons in Scanner Modal */}
-            <div className="modal-actions" style={{ display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '0.75rem', marginTop: '1.5rem', width: '100%' }}>
-              <button 
-                type="button" 
-                className="btn-secondary" 
-                onClick={() => fileInputRef.current?.click()}
-                style={{ padding: '0.7rem 1.25rem', fontSize: '0.875rem', fontWeight: 600, borderRadius: '8px' }}
-              >
-                <FiUploadCloud style={{ marginRight: '0.4rem' }} /> Or Upload Image
-              </button>
-              <button 
-                type="button" 
-                className="btn-primary" 
-                onClick={closeScannerModal}
-                style={{ padding: '0.7rem 1.25rem', fontSize: '0.875rem', fontWeight: 600, borderRadius: '8px' }}
-              >
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* ----------------- QR VIEWER & PRINT LABEL MODAL ----------------- */}
       {showQrViewerModal && (
         <div className="modal-overlay modal-backdrop" onClick={() => setShowQrViewerModal(null)}>
@@ -840,6 +568,11 @@ const SystemManagement = ({ user }) => {
               <div style={{ marginTop: '0.75rem', fontSize: '1.25rem', fontWeight: 800, color: '#0f172a', letterSpacing: '0.05em' }}>
                 {showQrViewerModal.id || showQrViewerModal.vestId}
               </div>
+              {(showQrViewerModal.serialNumber || showQrViewerModal.esp32Serial) && (
+                <div style={{ fontSize: '0.85rem', color: '#ea580c', fontWeight: 700, fontFamily: 'monospace', marginTop: '0.2rem' }}>
+                  ESP32 S/N: {showQrViewerModal.serialNumber || showQrViewerModal.esp32Serial}
+                </div>
+              )}
               <div style={{ fontSize: '0.75rem', color: '#64748b', marginTop: '0.15rem' }}>
                 Scan with BeVest Mobile App to Pair
               </div>
@@ -875,6 +608,7 @@ const SystemManagement = ({ user }) => {
                             <div class="logo">BEVEST SAFETY HARDWARE</div>
                             <img src="${qrCodeDataUrl}" />
                             <div class="id">${showQrViewerModal.id}</div>
+                            ${(showQrViewerModal.serialNumber || showQrViewerModal.esp32Serial) ? `<div style="font-size:12px; font-weight:700; color:#ea580c; font-family:monospace; margin-top:2px; margin-bottom:4px;">ESP32 S/N: ${showQrViewerModal.serialNumber || showQrViewerModal.esp32Serial}</div>` : ''}
                             <div class="sub">Scan with BeVest Mobile to Pair</div>
                           </div>
                           <script>window.onload = function() { window.print(); window.close(); }</script>

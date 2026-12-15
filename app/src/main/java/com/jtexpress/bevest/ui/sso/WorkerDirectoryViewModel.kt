@@ -12,6 +12,8 @@ import com.jtexpress.bevest.utils.Outcome
 import com.jtexpress.bevest.utils.ServerClock
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -19,13 +21,13 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.update
 import javax.inject.Inject
 
 enum class WorkerFilter { ALL, ACTIVE, WARNING, DANGER, OFFLINE, UNASSIGNED }
 
 data class WorkerDirectoryState(
     val loading: Boolean = true,
+    val refreshing: Boolean = false,
     val error: String? = null,
     val noSite: Boolean = false,
     val all: List<WorkerLive> = emptyList(),
@@ -66,6 +68,8 @@ class WorkerDirectoryViewModel @Inject constructor(
 ) : ViewModel() {
 
     private val scope = MutableStateFlow<Pair<String?, String?>?>(null) // contractorId, siteId
+    private val refreshTrigger = MutableStateFlow(0L)
+    private val _refreshing = MutableStateFlow(false)
     private val query = MutableStateFlow("")
     private val filter = MutableStateFlow(WorkerFilter.ALL)
     fun start(contractorId: String?, siteId: String?) {
@@ -75,21 +79,40 @@ class WorkerDirectoryViewModel @Inject constructor(
     fun onQuery(value: String) { query.value = value }
     fun onFilter(value: WorkerFilter) { filter.value = value }
 
-    val state: StateFlow<WorkerDirectoryState> = scope.flatMapLatest { s ->
-        if (s == null) return@flatMapLatest flowOf(WorkerDirectoryState())
-        val (contractorId, siteId) = s
-        if (contractorId == null && siteId == null) {
-            return@flatMapLatest flowOf(WorkerDirectoryState(loading = false, noSite = true))
+    fun refreshReadings() {
+        if (_refreshing.value) return
+        viewModelScope.launch {
+            _refreshing.value = true
+            try {
+                monitoringRepository.refreshReadings()
+            } catch (_: Exception) {}
+            refreshTrigger.value = System.currentTimeMillis()
+            delay(600)
+            _refreshing.value = false
         }
+    }
+
+    val state: StateFlow<WorkerDirectoryState> = combine(
+        scope,
+        refreshTrigger,
+        _refreshing,
+    ) { s, _, isRefreshing ->
+        s to isRefreshing
+    }.flatMapLatest { (s, isRefreshing) ->
+        if (s == null) return@flatMapLatest flowOf(WorkerDirectoryState(refreshing = isRefreshing))
+        val (contractorId, siteId) = s
         workerRepository.observeWorkers(contractorId, siteId).flatMapLatest { outcome ->
             when (outcome) {
-                is Outcome.Failure -> flowOf(WorkerDirectoryState(loading = false, error = outcome.error.message))
+                is Outcome.Failure -> flowOf(WorkerDirectoryState(loading = false, error = outcome.error.message, refreshing = isRefreshing))
                 is Outcome.Success -> {
                     val workers = outcome.data
-                    val alertsFlow = if (siteId != null) {
-                        alertRepository.observeActiveAlerts(siteId)
+                    if (contractorId == null && siteId.isNullOrBlank() && workers.isEmpty()) {
+                        return@flatMapLatest flowOf(WorkerDirectoryState(loading = false, noSite = true, refreshing = isRefreshing))
+                    }
+                    val alertsFlow = if (contractorId != null) {
+                        alertRepository.observeContractorActiveAlerts(contractorId)
                     } else {
-                        alertRepository.observeContractorActiveAlerts(contractorId!!)
+                        alertRepository.observeActiveAlerts(siteId)
                     }
                     combine(
                         monitoringRepository.observeReadings(workers.map { it.workerId }),
@@ -102,9 +125,17 @@ class WorkerDirectoryViewModel @Inject constructor(
                         val alerts = (alertsOutcome as? Outcome.Success)?.data.orEmpty()
                         val live = workers.map { w ->
                             val r = readings[w.workerId]
-                            WorkerLive(w, r, engine.evaluate(r, alerts, w.workerId, now), engine.isStale(r, now))
+                            val age = w.effectiveAge
+                            WorkerLive(
+                                worker = w,
+                                reading = r,
+                                status = engine.evaluate(r, alerts, w.workerId, now, age),
+                                stale = engine.isStale(r, now),
+                                hrStatus = engine.evaluateHeartRate(r?.heartRate, age),
+                                tempStatus = engine.evaluateTemperature(r?.temperature, age),
+                            )
                         }.sortedBy { it.worker.fullName }
-                        WorkerDirectoryState(loading = false, all = live, query = q, filter = f)
+                        WorkerDirectoryState(loading = false, refreshing = isRefreshing, all = live, query = q, filter = f)
                     }
                 }
             }

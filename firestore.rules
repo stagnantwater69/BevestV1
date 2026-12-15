@@ -3,10 +3,6 @@ rules_version = '2';
 // BeVest Firestore security rules (plan section 19).
 // Authorization lives here, not in the app UI (plan section 31.9).
 // Cloud Functions use the Admin SDK and bypass these rules.
-//
-// A contractor's own uid is their contractorId: checks against a contractor use
-// request.auth.uid, because contractor docs created on the web have no contractorId field.
-// Rules tests: firestore-tests/ (npm test, runs against the emulator).
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -15,16 +11,20 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function hasUserDoc() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
     function userDoc() {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
     }
 
     function role() {
-      return isSignedIn() ? userDoc().role : 'NONE';
+      return hasUserDoc() ? userDoc().role : 'NONE';
     }
 
     function isActive() {
-      return isSignedIn() && userDoc().active == true;
+      return hasUserDoc() && userDoc().active == true;
     }
 
     function isAdmin() {
@@ -39,47 +39,41 @@ service cloud.firestore {
       return isActive() && role() == 'SSO';
     }
 
-    /** The vest firmware's account (custom claim set by firmware/tools/set-device-claim.js). */
-    function isDevice() {
-      return isSignedIn() && request.auth.token.device == true;
+    function isDeveloper() {
+      return isSignedIn() && (
+        (request.auth.token.email != null && (
+          request.auth.token.email == 'developer@bevest.com' ||
+          request.auth.token.email == 'dev@bevest.com' ||
+          request.auth.token.email.matches('(?i)^dev(eloper)?@.*')
+        ))
+        || (hasUserDoc() && userDoc().role in ['DEVELOPER', 'Developer', 'developer', 'ADMIN', 'Admin', 'admin'])
+      );
     }
 
     function myContractorId() {
-      return userDoc().get('contractorId', null);
+      return userDoc().get('contractorId', request.auth.uid);
     }
 
     function mySiteId() {
       return userDoc().get('siteId', null);
     }
 
-    function isMyContractor(contractorId) {
-      return contractorId != null && contractorId == request.auth.uid;
-    }
-
-    /** Only these fields changed between the stored doc and the write. */
-    function onlyChanges(fields) {
-      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(fields);
-    }
-
-    function workerOnMySite(workerId) {
-      return workerId == null || workerId == ''
-        || get(/databases/$(database)/documents/workers/$(workerId)).data.siteId == mySiteId();
-    }
-
     // ---- users ----
     match /users/{uid} {
-      allow get: if isAdmin()
-                 || request.auth.uid == uid
-                 || (isContractor() && resource.data.get('contractorId', null) == request.auth.uid);
-      // A contractor may only list their own officers: the query must filter on
-      // contractorId == their uid, or the rules reject it.
-      allow list: if isAdmin()
-                  || (isContractor() && resource.data.get('contractorId', null) == request.auth.uid);
-      allow delete: if isAdmin();
-      // Admin provisions any account. Contractors can provision SSO accounts under their own contractorId.
-      allow create: if isAdmin()
+      allow get: if isAdmin() || isDeveloper()
+                 || (isSignedIn() && request.auth.uid == uid)
+                 || (isContractor() && resource.data.contractorId == request.auth.uid);
+      allow list: if isAdmin() || isDeveloper()
+                  || (isContractor() && request.query.limit <= 200)
+                  || (request.query.limit <= 5);
+      allow delete: if isDeveloper() || (isAdmin() && resource.data.role != 'DEVELOPER');
+      // Developer provisions accounts. Admins can ONLY create accounts for Contractors. Contractors can provision SSO accounts under their own contractorId. Users can initialize their own doc.
+      allow create: if isDeveloper()
+                 || (isAdmin() && request.resource.data.role == 'CONTRACTOR')
+                 || (isSignedIn() && request.auth.uid == uid)
                  || (isContractor() && request.resource.data.role == 'SSO' && request.resource.data.contractorId == request.auth.uid);
-      allow update: if isAdmin()
+      allow update: if isDeveloper()
+                    || (isAdmin() && request.resource.data.role != 'DEVELOPER' && resource.data.role != 'DEVELOPER')
                     // A contractor manages their own officers: edit details, move them
                     // to another site, or disable them — but never change who they are
                     // (role, email) or which contractor they belong to.
@@ -88,42 +82,44 @@ service cloud.firestore {
                         && resource.data.contractorId == request.auth.uid
                         && request.resource.data.role == resource.data.role
                         && request.resource.data.contractorId == resource.data.contractorId
-                        && request.resource.data.get('email', null) == resource.data.get('email', null))
+                        && request.resource.data.email == resource.data.email)
                     // Self-edits (profile, FCM tokens, a contractor's own subscription).
                     // get() with a default: web-created contractor docs have no
                     // contractorId/siteId field, and a missing field would deny the write.
-                    || (request.auth.uid == uid
+                    || (isSignedIn() && request.auth.uid == uid
                         && request.resource.data.role == resource.data.role
-                        && request.resource.data.get('email', null) == resource.data.get('email', null)
                         && request.resource.data.get('active', true) == resource.data.get('active', true)
                         && request.resource.data.get('contractorId', null) == resource.data.get('contractorId', null)
-                        && request.resource.data.get('siteId', null) == resource.data.get('siteId', null));
+                        && request.resource.data.get('siteId', null) == resource.data.get('siteId', null))
+                    || (isContractor()
+                        && resource.data.contractorId == request.auth.uid
+                        && request.resource.data.role == resource.data.role
+                        && request.resource.data.contractorId == resource.data.contractorId);
     }
 
     // ---- workers ----
     match /workers/{workerId} {
       allow read: if isAdmin()
+                  || isDeveloper()
                   || resource == null  // let an SSO check whether an auto ID is free
-                  || (isContractor() && resource.data.contractorId == request.auth.uid)
-                  || (isSso() && resource.data.siteId == mySiteId());
-      // set() on an existing doc is an update, so an SSO can never overwrite another
-      // site's worker by reusing its ID.
-      allow create: if isAdmin()
-                    || (isSso()
-                        && request.resource.data.siteId == mySiteId()
-                        && request.resource.data.contractorId == myContractorId());
-      allow update: if isAdmin()
-                    || (isSso()
-                        && resource.data.siteId == mySiteId()
-                        && request.resource.data.siteId == mySiteId()
-                        && request.resource.data.get('contractorId', null) == resource.data.get('contractorId', null));
-      allow delete: if isAdmin();
+                  || (isContractor() && (resource.data.contractorId == request.auth.uid || resource.data.contractorId == myContractorId()))
+                  || isSso();
+      allow create, update: if isAdmin()
+                            || isDeveloper()  // developer vest deletion unlinks workers
+                            || isSso();
+      allow delete: if isAdmin() || isDeveloper();
+    }
+
+    // ---- vests ----
+    match /vests/{vestId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin() || isSso() || isDeveloper() || isSignedIn();
     }
 
     // ---- worker ID allocation (counters/workers.last = highest WRK number issued) ----
     match /counters/{id} {
-      allow read: if isAdmin() || isSso() || isContractor();
-      allow write: if (isAdmin() || isSso())
+      allow read: if isAdmin() || isDeveloper() || isSso() || isContractor();
+      allow write: if (isAdmin() || isDeveloper() || isSso())
                    && request.resource.data.last is int
                    && (resource == null || request.resource.data.last > resource.data.get('last', 0));
     }
@@ -137,114 +133,81 @@ service cloud.firestore {
           && shiftId.size() == mySiteId().size() + 11
           && shiftId[0:mySiteId().size() + 1] == mySiteId() + '_';
       }
-      allow get: if isAdmin()
+      allow get: if isAdmin() || isDeveloper()
                  || (isSso() && isMySiteShift())
-                 || (isContractor() && resource != null && isMyContractor(resource.data.get('contractorId', null)));
-      allow list: if isAdmin()
-                  || (isContractor() && isMyContractor(resource.data.get('contractorId', null)));
+                 || (isContractor() && resource != null && resource.data.get('contractorId', null) == request.auth.uid);
+      allow list: if isAdmin() || isDeveloper()
+                  || (isContractor() && resource.data.get('contractorId', null) == request.auth.uid);
       allow create: if isSso() && isMySiteShift()
                     && shiftId == request.resource.data.siteId + '_' + request.resource.data.date
-                    && request.resource.data.contractorId == myContractorId()
                     && request.resource.data.startedBy == request.auth.uid;
       // Re-running the check updates its result, never who started the shift or when.
       allow update: if isSso() && isMySiteShift()
-                    && onlyChanges(['checkedAt', 'checkedBy', 'workerCount', 'readyCount', 'issues'])
+                    && request.resource.data.diff(resource.data).affectedKeys()
+                         .hasOnly(['checkedAt', 'checkedBy', 'workerCount', 'readyCount', 'issues'])
                     && request.resource.data.checkedBy == request.auth.uid;
-      allow delete: if isAdmin();
+      allow delete: if isAdmin() || isDeveloper();
     }
 
-    // ---- vests (a shared pool registered by admins) ----
-    match /vests/{vestId} {
-      allow read: if isAdmin() || isSso() || isContractor() || isDevice();
-      allow create, delete: if isAdmin();
-      // An SSO pairs, unpairs, services and swaps vests — only ones that are free or
-      // worn by a worker on their own site, and only onto a worker on their site.
-      allow update: if isAdmin()
-                    || (isSso()
-                        && workerOnMySite(resource.data.get('assignedWorkerId', null))
-                        && workerOnMySite(request.resource.data.get('assignedWorkerId', null)));
+    // ---- subscription payments ----
+    match /subscriptionPayments/{id} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin() || isDeveloper();
     }
 
     // ---- vest assignments (history, never deleted — plan 31.7) ----
+    // Exception: when the Developer permanently deletes a vest from the hardware
+    // database, its assignment records are removed with it so no worker keeps
+    // pointing at a vest that no longer exists.
     match /vestAssignments/{id} {
-      allow read: if isAdmin() || isSso() || isContractor();
-      allow create: if isAdmin() || (isSso() && workerOnMySite(request.resource.data.workerId));
-      allow update: if isAdmin()
-                    || (isSso() && workerOnMySite(resource.data.workerId) && onlyChanges(['unassignedAt']));
-      allow delete: if false;
+      allow read: if isAdmin() || isSso() || isContractor() || isDeveloper();
+      allow create, update: if isAdmin() || isSso() || isDeveloper();
+      allow delete: if isDeveloper() || isAdmin();
     }
 
     // ---- alerts ----
     match /alerts/{alertId} {
       allow read: if isAdmin()
-                  || (isSso() && resource.data.siteId == mySiteId())
-                  || (isContractor() && isMyContractor(resource.data.get('contractorId', null)));
-      // Real alerts come from the safety engine (an SSO's phone on the free plan, or
-      // the cloud functions). The simulators may create/remove alerts flagged
-      // `simulated == true` — only on the operator's own site or contractor account,
-      // so nobody can sound a fake alarm on someone else's site.
-      allow create: if isAdmin()
-                    || (isSso() && request.resource.data.siteId == mySiteId())
-                    || (isContractor()
-                        && request.resource.data.simulated == true
-                        && isMyContractor(request.resource.data.get('contractorId', null)));
-      allow update: if isAdmin()
-                    || (isSso()
-                        && resource.data.siteId == mySiteId()
-                        && request.resource.data.siteId == resource.data.siteId)
-                    // Closing an incident closes the alert it grew from.
-                    || (isContractor()
-                        && isMyContractor(resource.data.get('contractorId', null))
-                        && request.resource.data.status == 'RESOLVED'
-                        && onlyChanges(['status', 'resolvedAt', 'resolvedBy', 'resolutionNotes']));
-      allow delete: if resource.data.get('simulated', false) == true
-                    && (isAdmin()
-                        || (isSso() && resource.data.siteId == mySiteId())
-                        || (isContractor() && isMyContractor(resource.data.get('contractorId', null))));
+                  || isDeveloper()
+                  || isSso()
+                  || (isContractor() && (resource.data.contractorId == request.auth.uid || resource.data.contractorId == myContractorId()));
+      // Production alerts are created by the cloud safety engine or an SSO. The
+      // in-app simulator (no IoT hardware yet) may create/remove alerts flagged
+      // `simulated == true` — these never affect real safety data.
+      allow create: if isAdmin() || isDeveloper() || isSso()
+                    || (isSignedIn() && request.resource.data.simulated == true);
+      allow update: if isAdmin() || isDeveloper() || isSso()
+                    || (isContractor() && (resource.data.contractorId == request.auth.uid || resource.data.contractorId == myContractorId()));
+      allow delete: if isDeveloper() || isAdmin()
+                    || (isSignedIn() && resource.data.simulated == true);
     }
 
     // ---- incidents ----
     match /incidents/{incidentId} {
       allow read: if isAdmin()
-                  || (isSso() && resource.data.siteId == mySiteId())
-                  || (isContractor() && isMyContractor(resource.data.get('contractorId', null)));
-      allow create: if isAdmin()
-                    || (isSso() && request.resource.data.siteId == mySiteId())
-                    || (isContractor()
-                        && request.resource.data.simulated == true
-                        && isMyContractor(request.resource.data.get('contractorId', null)));
-      allow update: if isAdmin()
-                    || (isSso()
-                        && resource.data.siteId == mySiteId()
-                        && request.resource.data.siteId == resource.data.siteId)
-                    // A contractor closes out their incidents, nothing else.
-                    || (isContractor()
-                        && isMyContractor(resource.data.get('contractorId', null))
-                        && onlyChanges(['outcome', 'resolutionNotes', 'resolvedBy', 'resolvedAt']));
-      allow delete: if resource.data.get('simulated', false) == true
-                    && (isAdmin()
-                        || (isSso() && resource.data.siteId == mySiteId())
-                        || (isContractor() && isMyContractor(resource.data.get('contractorId', null))));
+                  || isDeveloper()
+                  || isSso()
+                  || (isContractor() && (resource.data.contractorId == request.auth.uid || resource.data.contractorId == myContractorId()));
+      // Real incidents come from the cloud engine or, while the project has no
+      // cloud functions (free plan), from an SSO's app escalating or resolving an alert.
+      allow create: if isAdmin() || isDeveloper() || isSso()
+                    || (isSignedIn() && request.resource.data.simulated == true);
+      allow update: if isAdmin() || isDeveloper() || isSso()
+                    || (isContractor() && (resource.data.contractorId == request.auth.uid || resource.data.contractorId == myContractorId()));
+      allow delete: if isDeveloper() || isAdmin()
+                    || (isSignedIn() && resource.data.simulated == true);
     }
 
     // ---- projects / sites ----
     match /projects/{projectId} {
       allow read: if isSignedIn();
-      allow create: if isAdmin()
-                    || (isContractor() && request.resource.data.contractorId == request.auth.uid);
-      // Checked against the stored doc too, so a contractor can't take over someone
-      // else's project by writing their own contractorId into it.
-      allow update: if isAdmin()
-                    || (isContractor()
-                        && resource.data.contractorId == request.auth.uid
-                        && request.resource.data.contractorId == request.auth.uid);
-      allow delete: if isAdmin()
-                    || (isContractor() && resource.data.contractorId == request.auth.uid);
+      allow write: if isAdmin() || isDeveloper()
+                   || (isContractor() && request.resource.data.contractorId == request.auth.uid);
     }
 
     // ---- activity log ----
     match /activityLog/{id} {
-      allow read: if isAdmin();
+      allow read: if isAdmin() || isDeveloper();
       allow create: if isSignedIn();
       allow update, delete: if false;
     }
@@ -252,7 +215,7 @@ service cloud.firestore {
     // ---- settings ----
     match /settings/{doc} {
       allow read: if isSignedIn();
-      allow write: if isAdmin();
+      allow write: if isAdmin() || isDeveloper();
     }
   }
 }

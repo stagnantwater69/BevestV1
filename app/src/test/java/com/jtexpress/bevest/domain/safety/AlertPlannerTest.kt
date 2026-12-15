@@ -15,7 +15,9 @@ import org.junit.Test
 class AlertPlannerTest {
 
     private val now = 1_000_000_000L
-    private val config = ThresholdConfig()
+    // Escalation comes before the unanswered flag in these cases, so pin the timeout
+    // shorter than unansweredTimeoutSeconds rather than rely on the default.
+    private val config = ThresholdConfig(responseTimeoutSeconds = 15)
     private val worker = Worker(workerId = "WRK-001", siteId = "SITE-1", contractorId = "C1", assignedVestId = "VEST-001")
     private val online = 10 * 60_000L
 

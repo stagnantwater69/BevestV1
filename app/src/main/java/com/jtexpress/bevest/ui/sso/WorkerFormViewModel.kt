@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.jtexpress.bevest.domain.model.ProjectSite
 import com.jtexpress.bevest.domain.model.SafetyStatus
 import com.jtexpress.bevest.domain.model.Worker
+import com.jtexpress.bevest.domain.model.calculateAgeFromBirthdate
 import com.jtexpress.bevest.domain.repository.ProjectRepository
 import com.jtexpress.bevest.domain.repository.WorkerRepository
 import com.jtexpress.bevest.utils.AppError
@@ -27,6 +28,10 @@ data class WorkerFormState(
     val firstName: String = "",
     val lastName: String = "",
     val phone: String = "",
+    val birthday: String = "",
+    val age: Int? = null,
+    val floorNumber: String = "",
+    val jobPosition: String = "",
     val photoUrl: String? = null,
     val active: Boolean = true,
     val projects: List<ProjectSite> = emptyList(),
@@ -79,18 +84,26 @@ class WorkerFormViewModel @Inject constructor(
                 }
             } else {
                 when (val r = workerRepository.getWorker(editingId)) {
-                    is Outcome.Success -> _state.update {
-                        it.copy(
-                            loaded = true,
-                            workerId = r.data.workerId,
-                            firstName = r.data.firstName,
-                            lastName = r.data.lastName,
-                            phone = r.data.phone,
-                            photoUrl = r.data.photoUrl,
-                            active = r.data.active,
-                            projects = projects,
-                            selectedProjectId = r.data.siteId ?: site,
-                        )
+                    is Outcome.Success -> {
+                        val bday = r.data.birthday.orEmpty()
+                        val computedAge = calculateAgeFromBirthdate(bday) ?: r.data.age
+                        _state.update {
+                            it.copy(
+                                loaded = true,
+                                workerId = r.data.workerId,
+                                firstName = r.data.firstName,
+                                lastName = r.data.lastName,
+                                phone = r.data.phone,
+                                birthday = bday,
+                                age = computedAge,
+                                floorNumber = r.data.floorNumber.orEmpty(),
+                                jobPosition = r.data.jobPosition.orEmpty(),
+                                photoUrl = r.data.photoUrl,
+                                active = r.data.active,
+                                projects = projects,
+                                selectedProjectId = r.data.siteId ?: site,
+                            )
+                        }
                     }
                     is Outcome.Failure -> _state.update {
                         it.copy(loaded = true, formError = r.error.message, projects = projects)
@@ -124,6 +137,14 @@ class WorkerFormViewModel @Inject constructor(
     fun onFirstName(v: String) = _state.update { it.copy(firstName = v, firstNameError = null) }
     fun onLastName(v: String) = _state.update { it.copy(lastName = v, lastNameError = null) }
     fun onPhone(v: String) = _state.update { it.copy(phone = v, phoneError = null) }
+    fun onBirthday(v: String) = _state.update {
+        it.copy(
+            birthday = v,
+            age = calculateAgeFromBirthdate(v),
+        )
+    }
+    fun onFloorNumber(v: String) = _state.update { it.copy(floorNumber = v) }
+    fun onJobPosition(v: String) = _state.update { it.copy(jobPosition = v) }
     fun onProjectSelected(projectId: String) =
         _state.update { it.copy(selectedProjectId = projectId, projectError = null, formError = null) }
     fun onPhotoPicked(bytes: ByteArray) { pendingPhoto = bytes }
@@ -132,7 +153,8 @@ class WorkerFormViewModel @Inject constructor(
         val s = _state.value
         val fErr = Validators.required(s.firstName, "First name")
         val lErr = Validators.required(s.lastName, "Last name")
-        val pErr = Validators.phone(s.phone, required = false)
+        val formattedPhone = Validators.formatPhoneWithCountryCode(s.phone)
+        val pErr = Validators.phone(formattedPhone, required = false)
         val projErr = if (!s.isEdit && s.selectedProjectId.isNullOrBlank()) "Choose a project site" else null
         if (fErr != null || lErr != null || pErr != null || projErr != null) {
             _state.update {
@@ -156,11 +178,17 @@ class WorkerFormViewModel @Inject constructor(
     }
 
     private suspend fun saveEdit(s: WorkerFormState, siteId: String?) {
+        val bday = s.birthday.trim().takeIf { it.isNotBlank() }
+        val computedAge = calculateAgeFromBirthdate(bday) ?: s.age
         val worker = Worker(
             workerId = s.workerId,
             firstName = s.firstName.trim(),
             lastName = s.lastName.trim(),
-            phone = s.phone.trim(),
+            phone = Validators.formatPhoneWithCountryCode(s.phone),
+            birthday = bday,
+            age = computedAge,
+            floorNumber = s.floorNumber.trim().takeIf { it.isNotBlank() },
+            jobPosition = s.jobPosition.trim().takeIf { it.isNotBlank() },
             photoUrl = s.photoUrl,
             contractorId = contractorId,
             siteId = siteId,
@@ -180,12 +208,18 @@ class WorkerFormViewModel @Inject constructor(
 
     private suspend fun saveNew(s: WorkerFormState, siteId: String?) {
         var candidate = s.workerId
+        val bday = s.birthday.trim().takeIf { it.isNotBlank() }
+        val computedAge = calculateAgeFromBirthdate(bday) ?: s.age
         repeat(15) {
             val worker = Worker(
                 workerId = candidate,
                 firstName = s.firstName.trim(),
                 lastName = s.lastName.trim(),
-                phone = s.phone.trim(),
+                phone = Validators.formatPhoneWithCountryCode(s.phone),
+                birthday = bday,
+                age = computedAge,
+                floorNumber = s.floorNumber.trim().takeIf { it.isNotBlank() },
+                jobPosition = s.jobPosition.trim().takeIf { it.isNotBlank() },
                 photoUrl = s.photoUrl,
                 contractorId = contractorId,
                 siteId = siteId,

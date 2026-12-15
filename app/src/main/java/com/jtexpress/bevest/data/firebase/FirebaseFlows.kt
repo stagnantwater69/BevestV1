@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 
 /**
  * Cold flows over Firebase listeners. The listener is always removed when the collector
@@ -83,3 +85,9 @@ fun <T> Flow<Outcome<T>>.retryReporting(): Flow<Outcome<T>> =
 
 internal fun retryDelayMs(attempt: Long): Long =
     (1_000L shl attempt.coerceAtMost(5).toInt()).coerceAtMost(30_000L)
+
+fun RtQuery.valueEventsOrNull(): Flow<DataSnapshot?> =
+    valueEvents()
+        .map<DataSnapshot, DataSnapshot?> { it }
+        .onStart { emit(null) }
+        .retryForever { emit(null) }

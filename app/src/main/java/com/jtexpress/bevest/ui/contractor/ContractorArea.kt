@@ -15,17 +15,21 @@ import com.jtexpress.bevest.navigation.Routes
 import com.jtexpress.bevest.ui.common.BottomTab
 import com.jtexpress.bevest.ui.theme.BevestIcons
 import com.jtexpress.bevest.ui.common.RoleScaffold
-import com.jtexpress.bevest.ui.sim.SimulationScreen
 import com.jtexpress.bevest.ui.common.profileDestinations
 
 /**
- * Jump to another bottom tab the way the bar itself does, so a dashboard shortcut lands
- * on the tab (highlighted, with its own back stack) instead of pushing a copy of it.
+ * Jump to another bottom tab the way the bar itself does, routing straight to the
+ * original root tab destination without restoring nested child stacks.
  */
-private fun NavHostController.openTab(route: String) = navigate(route) {
-    popUpTo(Routes.CONTRACTOR_DASHBOARD) { saveState = true }
-    launchSingleTop = true
-    restoreState = true
+private fun NavHostController.openTab(route: String) {
+    val popped = popBackStack(route, inclusive = false)
+    if (!popped) {
+        navigate(route) {
+            popUpTo(Routes.CONTRACTOR_DASHBOARD) { saveState = false }
+            launchSingleTop = true
+            restoreState = false
+        }
+    }
 }
 
 @Composable
@@ -61,8 +65,6 @@ fun ContractorArea(
             add(BottomTab(Routes.CONTRACTOR_SSOS, "SSO", BevestIcons.Officer))
             add(BottomTab(Routes.CONTRACTOR_REPORTS, "Reports", BevestIcons.Reports))
             add(BottomTab(Routes.CONTRACTOR_SUBSCRIPTION, "Plan", BevestIcons.Subscription))
-            // Demo tooling: a tab in debug builds, absent from release.
-            if (BuildConfig.DEBUG) add(BottomTab(Routes.SIMULATION, "Simulation", BevestIcons.Simulator))
         },
         startRoute = Routes.CONTRACTOR_DASHBOARD,
     ) { navController ->
@@ -127,11 +129,6 @@ fun ContractorArea(
                 actorId = user.uid,
                 onBack = { navController.popBackStack() },
             )
-        }
-        if (BuildConfig.DEBUG) {
-            composable(Routes.SIMULATION) {
-                SimulationScreen(user = user, onBack = { navController.openTab(Routes.CONTRACTOR_DASHBOARD) })
-            }
         }
         profileDestinations(navController, onSignOut)
     }

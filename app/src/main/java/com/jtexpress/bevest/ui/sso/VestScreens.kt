@@ -1,5 +1,18 @@
 package com.jtexpress.bevest.ui.sso
 
+import android.Manifest
+import android.bluetooth.BluetoothAdapter
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.core.content.ContextCompat
+
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -7,6 +20,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,16 +31,27 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Bluetooth
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.Wifi
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.jtexpress.bevest.data.ble.BleConnectionState
+import com.jtexpress.bevest.data.ble.DiscoveredBleVest
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,6 +64,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -45,7 +72,10 @@ import com.jtexpress.bevest.domain.model.SafetyStatus
 import com.jtexpress.bevest.domain.model.User
 import com.jtexpress.bevest.domain.model.Vest
 import com.jtexpress.bevest.domain.model.VestStatus
+import com.jtexpress.bevest.domain.model.Worker
 import com.jtexpress.bevest.ui.common.BatteryIndicator
+import com.jtexpress.bevest.ui.common.WifiSignalIndicator
+import com.jtexpress.bevest.ui.common.WifiSignalLevel
 import com.jtexpress.bevest.ui.common.BevestScaffold
 import com.jtexpress.bevest.ui.common.ConfirmationDialog
 import com.jtexpress.bevest.ui.common.ConnectionIndicator
@@ -119,8 +149,8 @@ fun VestListScreen(
             // understood glyph, and this is the screen's primary action.
             ExtendedFloatingActionButton(
                 onClick = onPairVest,
-                icon = { Icon(BevestIcons.Scan, contentDescription = null) },
-                text = { Text("Pair vest") },
+                icon = { Icon(BevestIcons.Add, contentDescription = null) },
+                text = { Text("Add Vest") },
             )
         },
     ) { padding ->
@@ -134,7 +164,7 @@ fun VestListScreen(
                 message = "Pair a vest with a worker to start monitoring. You'll need " +
                     "the vest's QR code or its printed ID.",
                 icon = BevestIcons.Vests,
-                actionLabel = "Pair a vest",
+                actionLabel = "Add Vest",
                 onAction = onPairVest,
                 modifier = Modifier.padding(padding),
             )
@@ -199,6 +229,7 @@ fun VestListScreen(
  * detail screen. The old version put status, assignment, battery and connectivity into
  * one run-on line of text, which made every row look identical.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun VestRow(vest: Vest, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val color = vestColor(vest.status)
@@ -216,7 +247,9 @@ private fun VestRow(vest: Vest, onClick: () -> Unit, modifier: Modifier = Modifi
         shadowElevation = Elevation.card,
     ) {
         Row(
-            Modifier.padding(Spacing.lg),
+            Modifier
+                .fillMaxWidth()
+                .padding(Spacing.lg),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Spacing.md),
         ) {
@@ -236,24 +269,49 @@ private fun VestRow(vest: Vest, onClick: () -> Unit, modifier: Modifier = Modifi
             }
             Column(
                 Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    vest.vestId,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    vest.assignedWorkerId?.let { "Worn by $it" } ?: "Not assigned",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                ) {
+                    Column(
+                        Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            vest.vestId,
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            vest.assignedWorkerId?.let { "Worn by $it" } ?: "Not assigned",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Column(
+                        horizontalAlignment = Alignment.End,
+                        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                    ) {
+                        StatusBadge(text = vest.status.label(), color = color)
+                        if (lowBattery) {
+                            StatusBadge(
+                                text = "Charge",
+                                color = LocalStatusPalette.current.warning,
+                                icon = BevestIcons.BatteryLow,
+                            )
+                        }
+                    }
+                }
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                    verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -264,22 +322,12 @@ private fun VestRow(vest: Vest, onClick: () -> Unit, modifier: Modifier = Modifi
                             if (vest.online) "Online" else DateTimeUtils.relativeAge(vest.lastSeen),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
                         )
                     }
                     BatteryIndicator(vest.batteryPercent)
-                }
-            }
-            Column(
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(Spacing.xs),
-            ) {
-                StatusBadge(text = vest.status.label(), color = color)
-                if (lowBattery) {
-                    StatusBadge(
-                        text = "Charge",
-                        color = LocalStatusPalette.current.warning,
-                        icon = BevestIcons.BatteryLow,
-                    )
+                    WifiSignalIndicator(rssi = vest.wifiRssi, online = vest.online, compact = true)
                 }
             }
         }
@@ -293,11 +341,23 @@ fun VestDetailScreen(
     vestId: String,
     actorId: String,
     onBack: () -> Unit,
+    user: User? = null,
     viewModel: VestDetailViewModel = hiltViewModel(),
 ) {
+    LaunchedEffect(user) {
+        if (user != null) {
+            viewModel.bind(user)
+        }
+    }
     val state = viewModel.state.collectAsStateWithLifecycle().value
     val palette = LocalStatusPalette.current
     var confirmUnassign by remember { mutableStateOf(false) }
+    var showAssignWorkerDialog by remember { mutableStateOf(false) }
+    var showChangeWifiDialog by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        onDispose { viewModel.disconnectBle() }
+    }
 
     BevestScaffold(
         title = state.vest?.vestId ?: "Vest",
@@ -369,10 +429,13 @@ fun VestDetailScreen(
                                 }
                             }
                             ReflectiveBand(thickness = 2.dp, emphasis = 0.7f)
-                            Row(
-                                Modifier.padding(Spacing.lg),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(Spacing.lg),
+                            @OptIn(ExperimentalLayoutApi::class)
+                            FlowRow(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(Spacing.lg),
+                                horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                                verticalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterVertically),
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
@@ -383,44 +446,112 @@ fun VestDetailScreen(
                                         if (vest.online) "Online" else "Offline",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
                                     )
                                 }
                                 BatteryIndicator(vest.batteryPercent)
+                                WifiSignalIndicator(rssi = vest.wifiRssi, online = vest.online, compact = true)
                                 Spacer(Modifier.weight(1f))
                                 Text(
                                     DateTimeUtils.relativeAge(vest.lastSeen),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
                                 )
                             }
                         }
                     }
 
                     // ---- Assignment ----
-                    SectionHeader("Assignment")
+                    SectionHeader(
+                        title = "Assignment",
+                        supporting = "Pair or reassign this vest to an active site worker",
+                    )
+                    val currentWearerLabel = vest.assignedWorkerId
+                        ?.takeIf { it.isNotBlank() }
+                        ?.let { state.workerNameById[it] ?: it }
+                        ?: "Not assigned to anyone"
                     DetailRow(
                         label = "Current wearer",
-                        value = vest.assignedWorkerId ?: "Not assigned to anyone",
+                        value = currentWearerLabel,
                         icon = BevestIcons.Workers,
+                        valueColor = if (!vest.assignedWorkerId.isNullOrBlank()) palette.normal else null,
                     )
 
-                    if (!vest.assignedWorkerId.isNullOrBlank()) {
+                    if (vest.assignedWorkerId.isNullOrBlank()) {
+                        PrimaryButton(
+                            text = if (state.assigningWorker) "Assigning vest…" else "Assign vest to worker",
+                            onClick = { showAssignWorkerDialog = true },
+                            icon = BevestIcons.Workers,
+                            loading = state.assigningWorker,
+                            enabled = !state.assigningWorker,
+                        )
+                    } else {
+                        SecondaryButton(
+                            text = if (state.assigningWorker) "Reassigning…" else "Assign to a different worker",
+                            onClick = { showAssignWorkerDialog = true },
+                            icon = BevestIcons.Workers,
+                            enabled = !state.assigningWorker,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                         DangerButton(
                             text = "Unassign vest",
                             onClick = { confirmUnassign = true },
                         )
                     }
 
+                    // ---- Site Wi-Fi Network (Option 1: Hybrid Cloud + BLE Re-Provisioning) ----
+                    SectionHeader(
+                        title = "Site Wi-Fi network",
+                        supporting = "Change Wi-Fi SSID & password when moving this vest to another site",
+                    )
+                    DetailRow(
+                        label = "Configured Wi-Fi",
+                        value = vest.wifiSsid?.takeIf { it.isNotBlank() }
+                            ?: if (vest.online) "Connected (active stream)" else "Not connected",
+                        icon = Icons.Outlined.Wifi,
+                        valueColor = if (vest.online) palette.normal else null,
+                    )
+                    val signalLevel = WifiSignalLevel.fromRssi(vest.wifiRssi, vest.online)
+                    DetailRow(
+                        label = "Wi-Fi Signal",
+                        value = if (vest.online && vest.wifiRssi != null) {
+                            "${vest.wifiRssi} dBm (${signalLevel.label})"
+                        } else if (vest.online) {
+                            "Connected"
+                        } else {
+                            "Offline / No Signal"
+                        },
+                        icon = signalLevel.icon(),
+                        valueColor = signalLevel.color(palette),
+                    )
+                    SecondaryButton(
+                        text = "Change Wi-Fi network",
+                        onClick = {
+                            viewModel.resetWifiDialogState(vest.wifiSsid)
+                            showChangeWifiDialog = true
+                        },
+                        icon = Icons.Outlined.Wifi,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
                     // ---- Service ----
                     SectionHeader(
                         title = "Service",
                         supporting = "Take a vest out of use while it is repaired",
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(Spacing.md)) {
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                        verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    ) {
                         SecondaryButton(
                             text = "Needs service",
                             onClick = { viewModel.setStatus(VestStatus.MAINTENANCE) },
-                            icon = BevestIcons.Simulator,
+                            icon = BevestIcons.Maintenance,
                             enabled = vest.status != VestStatus.MAINTENANCE,
                             modifier = Modifier.weight(1f),
                         )
@@ -449,9 +580,10 @@ fun VestDetailScreen(
                     } else {
                         state.assignments.forEach { a ->
                             val current = a.unassignedAt == null
+                            val workerLabel = state.workerNameById[a.workerId] ?: a.workerId
                             DetailRow(
                                 label = if (current) "Current" else "Previous",
-                                value = "${a.workerId}  ·  ${DateTimeUtils.formatDate(a.assignedAt)} → " +
+                                value = "$workerLabel  ·  ${DateTimeUtils.formatDate(a.assignedAt)} → " +
                                     (a.unassignedAt?.let { DateTimeUtils.formatDate(it) } ?: "now"),
                                 icon = BevestIcons.History,
                                 valueColor = if (current) palette.normal else null,
@@ -474,118 +606,166 @@ fun VestDetailScreen(
             onDismiss = { confirmUnassign = false },
         )
     }
-}
 
-// ------------------------------------------------------------------- pair
-
-/**
- * Pairing a vest to a worker, in three steps.
- *
- * The step indicator is the reflective band, segmented — the same device that separates
- * sections elsewhere, here doing duty as progress. It replaces the old "Step 2 of 3"
- * text label, which told the user where they were but not how far they had to go.
- */
-@Composable
-fun PairVestScreen(
-    user: User,
-    onDone: () -> Unit,
-    viewModel: PairVestViewModel = hiltViewModel(),
-) {
-    LaunchedEffect(user.siteId) { viewModel.bind(user.siteId) }
-    val state = viewModel.state.collectAsStateWithLifecycle().value
-
-    LaunchedEffect(state.step) { if (state.step == PairStep.DONE) onDone() }
-
-    val stepTitle = when (state.step) {
-        PairStep.IDENTIFY -> "Identify the vest"
-        PairStep.SELECT_WORKER -> "Choose a worker"
-        PairStep.CONNECTION_TEST -> "Test the connection"
-        PairStep.DONE -> "Paired"
+    if (showAssignWorkerDialog && state.vest != null) {
+        AssignWorkerToVestDialog(
+            vest = state.vest,
+            workers = state.activeWorkers,
+            assigning = state.assigningWorker,
+            onSelectWorker = { selectedWorkerId ->
+                showAssignWorkerDialog = false
+                viewModel.assignToWorker(selectedWorkerId, actorId)
+            },
+            onDismiss = { showAssignWorkerDialog = false },
+        )
     }
 
-    BevestScaffold(
-        title = "Pair vest",
-        subtitle = "Step ${state.step.ordinal + 1} of 3",
-        onBack = if (state.step == PairStep.IDENTIFY) onDone else viewModel::back,
-    ) { padding ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(padding),
+    if (showChangeWifiDialog && state.vest != null) {
+        ChangeVestWifiDialog(
+            vest = state.vest,
+            wifiUi = state.wifiUi,
+            onSsidChange = viewModel::onWifiSsidInput,
+            onPassChange = viewModel::onWifiPassInput,
+            onTriggerRemoteBleAndScan = viewModel::triggerRemoteBleModeAndScan,
+            onStartBleScan = viewModel::startBleScan,
+            onConnectBle = viewModel::connectBleVest,
+            onSendOverBle = viewModel::sendWifiOverBle,
+            onDismiss = {
+                viewModel.disconnectBle()
+                showChangeWifiDialog = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun AssignWorkerToVestDialog(
+    vest: Vest,
+    workers: List<Worker>,
+    assigning: Boolean,
+    onSelectWorker: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalStatusPalette.current
+    var searchQuery by remember { mutableStateOf("") }
+
+    val candidateWorkers = remember(workers, vest.assignedWorkerId, searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        workers.filter { w ->
+            w.workerId != vest.assignedWorkerId &&
+                (q.isBlank() || w.fullName.lowercase().contains(q) || w.workerId.lowercase().contains(q))
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Spacing.md, vertical = Spacing.lg)
+                .widthIn(max = 520.dp),
+            shape = BevestShapes.card,
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
         ) {
-            StepProgress(current = state.step.ordinal, total = 3)
-
             Column(
-                Modifier
-                    .fillMaxSize()
+                modifier = Modifier
+                    .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = Spacing.gutter, vertical = Spacing.lg)
-                    .animateContentSize(),
-                verticalArrangement = Arrangement.spacedBy(Spacing.lg),
+                    .padding(Spacing.lg),
+                verticalArrangement = Arrangement.spacedBy(Spacing.md),
             ) {
-                Text(stepTitle, style = MaterialTheme.typography.headlineSmall)
-
-                when (state.step) {
-                    PairStep.IDENTIFY -> {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                ) {
+                    Icon(
+                        BevestIcons.Workers,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Column(Modifier.weight(1f)) {
                         Text(
-                            "Scan the QR code printed on the vest, or type its ID below.",
-                            style = MaterialTheme.typography.bodyMedium,
+                            text = if (vest.assignedWorkerId.isNullOrBlank()) {
+                                "Assign ${vest.vestId} to Worker"
+                            } else {
+                                "Reassign ${vest.vestId} to Another Worker"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "Select an active worker to wear and be monitored by this vest",
+                            style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Surface(
-                            shape = BevestShapes.card,
-                            color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            QrScanner(onResult = viewModel::onScanned)
-                        }
-                        FormField(
-                            value = state.vestIdInput,
-                            onValueChange = viewModel::onVestIdInput,
-                            label = "Vest ID",
-                            error = state.vestIdError,
-                            helper = "Printed under the QR code",
-                            keyboardType = KeyboardType.Ascii,
-                            imeAction = ImeAction.Go,
-                            onImeAction = viewModel::identifyVest,
-                        )
-                        PrimaryButton(
-                            text = "Continue",
-                            onClick = viewModel::identifyVest,
-                            loading = state.checking,
-                            loadingText = "Checking…",
                         )
                     }
+                }
 
-                    PairStep.SELECT_WORKER -> {
-                        Text(
-                            "Assign vest ${state.identifiedVestId} to:",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        if (state.unassignedWorkers.isEmpty()) {
-                            EmptyState(
-                                title = "Everyone already has a vest",
-                                message = "Every active worker on this site is paired. " +
-                                    "Unassign a vest first, or register a new worker.",
-                                icon = BevestIcons.NoWorkers,
-                                modifier = Modifier.heightIn(min = 240.dp),
+                FormField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    label = "Search worker by name or ID",
+                    helper = "e.g. Juan or WRK-001",
+                    imeAction = ImeAction.Search,
+                )
+
+                if (candidateWorkers.isEmpty()) {
+                    Surface(
+                        shape = BevestShapes.inner,
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(Spacing.lg),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+                        ) {
+                            Text(
+                                text = if (workers.isEmpty()) "No active workers found" else "No matching workers",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (workers.isEmpty()) {
+                                    "Add an active worker in the Workers tab first."
+                                } else {
+                                    "Try clearing the search filter or choosing another worker."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        state.unassignedWorkers.forEach { w ->
+                    }
+                } else {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+                    ) {
+                        candidateWorkers.forEach { w ->
+                            val isUnassigned = w.assignedVestId.isNullOrBlank()
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = ComponentHeight.control)
-                                    .clip(BevestShapes.card)
-                                    .clickable(enabled = !state.submitting) { viewModel.selectWorker(w.workerId, user.uid) },
-                                shape = BevestShapes.card,
+                                    .clip(BevestShapes.inner)
+                                    .clickable(enabled = !assigning) { onSelectWorker(w.workerId) },
+                                shape = BevestShapes.inner,
                                 color = MaterialTheme.colorScheme.surface,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isUnassigned) {
+                                        palette.normal.copy(alpha = 0.5f)
+                                    } else {
+                                        MaterialTheme.colorScheme.outlineVariant
+                                    },
+                                ),
                             ) {
                                 Row(
-                                    Modifier.padding(Spacing.lg),
+                                    modifier = Modifier.padding(Spacing.md),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(Spacing.md),
                                 ) {
@@ -596,25 +776,950 @@ fun PairVestScreen(
                                     )
                                     Column(Modifier.weight(1f)) {
                                         Text(
-                                            w.fullName.ifBlank { w.workerId },
+                                            text = w.fullName.ifBlank { w.workerId },
                                             style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                         Text(
-                                            w.workerId,
+                                            text = if (isUnassigned) {
+                                                "${w.workerId} · Ready to assign"
+                                            } else {
+                                                "${w.workerId} · Currently wearing ${w.assignedVestId}"
+                                            },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
+                                    }
+                                    StatusBadge(
+                                        text = if (isUnassigned) "Available" else "Reassign",
+                                        color = if (isUnassigned) palette.normal else palette.warning,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                SecondaryButton(
+                    text = "Cancel",
+                    onClick = onDismiss,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChangeVestWifiDialog(
+    vest: Vest,
+    wifiUi: com.jtexpress.bevest.ui.vest.WifiReprovisionUiState,
+    onSsidChange: (String) -> Unit,
+    onPassChange: (String) -> Unit,
+    onTriggerRemoteBleAndScan: () -> Unit,
+    onStartBleScan: () -> Unit,
+    onConnectBle: (DiscoveredBleVest) -> Unit,
+    onSendOverBle: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LocalStatusPalette.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
+
+    val permissionsToRequest = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+            )
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { onStartBleScan() }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Spacing.md, vertical = Spacing.lg)
+                .widthIn(max = 520.dp),
+            shape = BevestShapes.card,
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(Spacing.lg),
+                verticalArrangement = Arrangement.spacedBy(Spacing.md),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                ) {
+                    Icon(
+                        Icons.Outlined.Bluetooth,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Change Wi-Fi via Bluetooth",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "${vest.vestId} · ${if (vest.online) "Currently Online" else "Currently Offline"}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                Text(
+                    text = "Connect to the vest via Bluetooth to configure its 2.4 GHz Wi-Fi network. If the vest is currently online, tap below to switch it into Bluetooth Pairing Mode.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                FormField(
+                    label = "New Site Wi-Fi SSID (2.4 GHz)",
+                    value = wifiUi.ssid,
+                    onValueChange = onSsidChange,
+                    error = wifiUi.ssidError,
+                    helper = "e.g. SiteB-Safety-WiFi",
+                    imeAction = ImeAction.Next,
+                )
+
+                FormField(
+                    label = "New Wi-Fi Password",
+                    value = wifiUi.pass,
+                    onValueChange = onPassChange,
+                    error = wifiUi.passError,
+                    helper = "Minimum 8 characters (WPA/WPA2)",
+                    keyboardType = KeyboardType.Password,
+                    isPassword = true,
+                    imeAction = ImeAction.Done,
+                    onImeAction = {
+                        keyboard?.hide()
+                        focus.clearFocus()
+                        if (wifiUi.connectedBle != null) {
+                            onSendOverBle()
+                        }
+                    },
+                )
+
+                if (wifiUi.connectedBle == null) {
+                    if (vest.online) {
+                        SecondaryButton(
+                            text = "Switch Online Vest to Bluetooth Mode",
+                            onClick = {
+                                permissionLauncher.launch(permissionsToRequest)
+                                onTriggerRemoteBleAndScan()
+                            },
+                            icon = Icons.Outlined.Bluetooth,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+
+                    SecondaryButton(
+                        text = if (wifiUi.scanningBle) "Scanning for Vest..." else "Scan Nearby Bluetooth Vests",
+                        onClick = { permissionLauncher.launch(permissionsToRequest) },
+                        icon = Icons.Outlined.Bluetooth,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    val cleanTargetMac = vest.macAddress?.replace(Regex("[^A-Fa-f0-9]"), "")?.uppercase()
+                    wifiUi.discoveredBles.forEach { dev ->
+                        val isThisVest = !cleanTargetMac.isNullOrBlank() && dev.cleanMac.equals(cleanTargetMac, ignoreCase = true)
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(BevestShapes.inner)
+                                .clickable { onConnectBle(dev) },
+                            shape = BevestShapes.inner,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isThisVest) palette.normal else MaterialTheme.colorScheme.outlineVariant,
+                            ),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(Spacing.md),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Bluetooth,
+                                    contentDescription = null,
+                                    tint = if (isThisVest) palette.normal else MaterialTheme.colorScheme.primary,
+                                )
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isThisVest) "${dev.name} (Matches ${vest.vestId})" else dev.name,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "MAC: ${dev.address} · RSSI: ${dev.rssi} dBm",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Text(
+                                    text = "Connect",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = BevestShapes.inner,
+                        color = palette.normal.copy(alpha = 0.1f),
+                        border = BorderStroke(1.dp, palette.normal),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(Spacing.md),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                        ) {
+                            Icon(Icons.Outlined.CheckCircle, contentDescription = null, tint = palette.normal)
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = "Connected to ${wifiUi.connectedBle.name}",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                wifiUi.bleStatusMsg?.let {
+                                    Text(
+                                        text = it,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    PrimaryButton(
+                        text = if (wifiUi.bleConnectionState == BleConnectionState.TRANSMITTING_WIFI) {
+                            "Verifying Wi-Fi on Vest..."
+                        } else {
+                            "Send New Wi-Fi over Bluetooth"
+                        },
+                        onClick = {
+                            keyboard?.hide()
+                            focus.clearFocus()
+                            onSendOverBle()
+                        },
+                        loading = wifiUi.bleConnectionState == BleConnectionState.TRANSMITTING_WIFI,
+                        enabled = wifiUi.bleConnectionState != BleConnectionState.TRANSMITTING_WIFI,
+                    )
+                }
+
+                wifiUi.bleStatusMsg?.takeIf {
+                    wifiUi.connectedBle == null && wifiUi.bleConnectionState != BleConnectionState.FAILED
+                }?.let {
+                    Text(
+                        text = it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                wifiUi.cloudSuccessMsg?.let { SuccessNote(it) }
+                if (wifiUi.bleConnectionState == BleConnectionState.SUCCESS_CONFIRMED) {
+                    SuccessNote("✓ Vest verified the Wi-Fi credentials, connected to \"${wifiUi.ssid.trim()}\", and resumed live streaming!")
+                }
+                wifiUi.errorMsg?.let { ErrorNote(it) }
+
+                SecondaryButton(
+                    text = "Close",
+                    onClick = onDismiss,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------- pair
+
+/**
+ * Reconstructed Add & Pair Vest Flow:
+ * 1. Request runtime Bluetooth Scan, Connect & Location permissions
+ * 2. Look for BLE signals nearby from Bevest smart vests
+ * 3. Connect over Bluetooth Low Energy GATT
+ * 4. Scan the physical QR code on the vest
+ * 5. Triple validation (Hardware MAC match + Database validation)
+ * 6. Wi-Fi setup & transmission over BLE
+ * 7. Assign worker (optional)
+ * 8. Instant Admin visibility in System Management
+ */
+@Composable
+fun PairVestScreen(
+    user: User,
+    onDone: () -> Unit,
+    viewModel: PairVestViewModel = hiltViewModel(),
+) {
+    val context = LocalContext.current
+    LaunchedEffect(user) { viewModel.bind(user) }
+    DisposableEffect(Unit) {
+        onDispose {
+            viewModel.disconnectIfNotFinished()
+        }
+    }
+    val state = viewModel.state.collectAsStateWithLifecycle().value
+
+    val requiredBlePermissions = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+            )
+        } else {
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION,
+            )
+        }
+    }
+
+    var hasBlePermissions by remember {
+        mutableStateOf(
+            requiredBlePermissions.all {
+                ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
+            }
+        )
+    }
+
+    val blePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
+        onResult = { permissionsMap ->
+            val allGranted = permissionsMap.values.all { it }
+            hasBlePermissions = allGranted
+            if (allGranted) {
+                viewModel.startBleScan()
+            }
+        }
+    )
+
+    LaunchedEffect(hasBlePermissions) {
+        if (!hasBlePermissions) {
+            blePermissionLauncher.launch(requiredBlePermissions)
+        } else {
+            viewModel.startBleScan()
+        }
+    }
+
+    val stepIndex = when (state.step) {
+        PairStep.LOOK_FOR_BLE -> 0
+        PairStep.BLE_CONNECTED -> 1
+        PairStep.SCAN_QR -> 2
+        PairStep.PROVISION_WIFI -> 3
+        PairStep.SELECT_WORKER -> 4
+        PairStep.CONNECTION_TEST -> 4
+        PairStep.DONE -> 4
+    }
+
+    val (stepTitle, stepSubtitle) = when (state.step) {
+        PairStep.LOOK_FOR_BLE -> "Search for Vest" to "Looking for nearby Bevest smart vests..."
+        PairStep.BLE_CONNECTED -> "Vest Connected" to (state.connectedBle?.name ?: "Connected")
+        PairStep.SCAN_QR -> "Scan Hardware QR Code" to "Authenticate hardware identity"
+        PairStep.PROVISION_WIFI -> "Site Wi-Fi Setup (Optional)" to "Configure wireless telemetry stream"
+        PairStep.SELECT_WORKER -> "Assign Worker (Optional)" to "Assign vest to a site worker"
+        PairStep.CONNECTION_TEST -> "Sensor Verification" to "Confirm sensor reporting"
+        PairStep.DONE -> "Registration Complete" to "Active in Company Directory"
+    }
+
+    BevestScaffold(
+        title = "Add & Pair Vest",
+        subtitle = "Step ${stepIndex + 1} of 5 · $stepSubtitle",
+                onBack = if (state.step == PairStep.LOOK_FOR_BLE || state.step == PairStep.DONE) {
+            {
+                viewModel.disconnectIfNotFinished()
+                onDone()
+            }
+        } else {
+            viewModel::back
+        },
+    ) { padding ->
+        Column(
+            Modifier
+                .fillMaxSize()
+                .padding(padding),
+        ) {
+            StepProgress(current = stepIndex, total = 5)
+
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = Spacing.gutter, vertical = Spacing.lg)
+                    .animateContentSize(),
+                verticalArrangement = Arrangement.spacedBy(Spacing.lg),
+            ) {
+                Text(stepTitle, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+
+                when (state.step) {
+                    // ── 1. Search for Vest ──────────────────────────────────────
+                    PairStep.LOOK_FOR_BLE -> {
+                        if (!hasBlePermissions) {
+                            Surface(
+                                shape = BevestShapes.card,
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    Modifier.padding(Spacing.lg),
+                                    verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(Spacing.sm)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Bluetooth,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                        Text(
+                                            "Bluetooth & Location Permissions Required",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = MaterialTheme.colorScheme.error,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                    Text(
+                                        "Android requires Bluetooth Scan, Connect, and Location permissions to discover and pair with nearby BeVest smart vests.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    PrimaryButton(
+                                        text = "Allow Required Permissions",
+                                        onClick = { blePermissionLauncher.launch(requiredBlePermissions) }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!viewModel.isBluetoothEnabled) {
+                            Surface(
+                                shape = BevestShapes.card,
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    Modifier.padding(Spacing.lg),
+                                    verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+                                ) {
+                                    Text(
+                                        "Bluetooth is Turned Off",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        "Please enable Bluetooth on your phone so the app can detect your smart vest.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    SecondaryButton(
+                                        text = "Open Bluetooth Settings",
+                                        onClick = {
+                                            try {
+                                                context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+                                            } catch (_: Exception) {}
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!viewModel.isLocationEnabled) {
+                            Surface(
+                                shape = BevestShapes.card,
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    Modifier.padding(Spacing.lg),
+                                    verticalArrangement = Arrangement.spacedBy(Spacing.sm)
+                                ) {
+                                    Text(
+                                        "Device Location is Turned Off",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        "Android requires Location Services to be active in phone quick settings to detect nearby vest signals.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    SecondaryButton(
+                                        text = "Open Location Settings",
+                                        onClick = {
+                                            try {
+                                                context.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+                                            } catch (_: Exception) {}
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        Text(
+                            "Hold your phone near the Bevest smart vest with power turned ON. The app will scan for nearby Vest signals.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+
+                        // ── Scanner Status Banner ──
+                        Surface(
+                            shape = BevestShapes.card,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(Spacing.lg),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(Spacing.md)
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(44.dp)
+                                        .clip(BevestShapes.round)
+                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Bluetooth,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(IconSize.medium)
+                                    )
+                                }
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        if (state.scanningBle) "Searching for nearby vests…" else "Search paused",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        state.bleStatusMsg ?: "Listening for Bevest vest signals",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+
+                        // ── Discovered Vests List ──
+                        if (state.discoveredBles.isEmpty()) {
+                            Surface(
+                                shape = BevestShapes.card,
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(Spacing.xl),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(Spacing.xs)
+                                ) {
+                                    Text(
+                                        "No vests found yet nearby",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        "Ensure your Bevest smart vest is powered ON and in pairing mode (onboard LED blinking).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                    )
+                                }
+                            }
+                        } else {
+                            Text(
+                                "Discovered Smart Vests (${state.discoveredBles.size})",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+
+                            state.discoveredBles.forEach { vest ->
+                                val deviceDisplayName = vest.name.ifBlank { "BEVEST-${vest.cleanMac.ifBlank { "SMART-VEST" }}" }
+
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(BevestShapes.card)
+                                        .clickable { viewModel.connectToBleVest(vest) },
+                                    shape = BevestShapes.card,
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+                                    shadowElevation = Elevation.card,
+                                ) {
+                                    Column(
+                                        Modifier
+                                            .fillMaxWidth()
+                                            .padding(Spacing.lg),
+                                        verticalArrangement = Arrangement.spacedBy(Spacing.md)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Box(
+                                                Modifier
+                                                    .size(46.dp)
+                                                    .clip(BevestShapes.inner)
+                                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.Bluetooth,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(IconSize.medium)
+                                                )
+                                            }
+                                            Column(Modifier.weight(1f)) {
+                                                Text(
+                                                    text = deviceDisplayName,
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = "MAC: ${vest.address}",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+
+                                        PrimaryButton(
+                                            text = "Connect to $deviceDisplayName",
+                                            onClick = { viewModel.connectToBleVest(vest) },
+                                            icon = Icons.Outlined.Bluetooth
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        SecondaryButton(
+                            text = if (state.scanningBle) "Finding Vest…" else "Find Vest",
+                            onClick = {
+                                if (!hasBlePermissions) {
+                                    blePermissionLauncher.launch(requiredBlePermissions)
+                                } else {
+                                    viewModel.startBleScan()
+                                }
+                            },
+                            icon = BevestIcons.Refresh
+                        )
+                    }
+
+                    // ── 2. Bluetooth Connected ──────────────────────────────────
+                    PairStep.BLE_CONNECTED -> {
+                        val deviceName = state.connectedBle?.name?.takeIf { it.isNotBlank() }
+                            ?: "BEVEST-${state.connectedBle?.cleanMac ?: "SMART-VEST"}"
+                        val deviceMac = state.connectedBle?.address ?: "N/A"
+
+                        Surface(
+                            shape = BevestShapes.card,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.5.dp, LocalStatusPalette.current.normal.copy(alpha = 0.5f)),
+                            shadowElevation = Elevation.card,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(Spacing.xl),
+                                verticalArrangement = Arrangement.spacedBy(Spacing.md),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(64.dp)
+                                        .clip(BevestShapes.round)
+                                        .background(LocalStatusPalette.current.normal.copy(alpha = 0.12f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.CheckCircle,
+                                        contentDescription = null,
+                                        tint = LocalStatusPalette.current.normal,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                }
+                                Text(
+                                    "Connected to $deviceName!",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                )
+                                Text(
+                                    "Connection Established",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                )
+
+                                Surface(
+                                    shape = BevestShapes.pill,
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                                ) {
+                                    Text(
+                                        text = "Hardware MAC: $deviceMac",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = Spacing.md, vertical = Spacing.xs)
+                                    )
+                                }
+
+                                Spacer(Modifier.height(Spacing.xs))
+                                Text(
+                                    "Next: Scan the physical QR code on the vest to verify hardware authenticity and add it to your company directory.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                )
+                            }
+                        }
+
+                        PrimaryButton(
+                            text = "Proceed to Scan QR Code",
+                            onClick = viewModel::proceedToQrScan,
+                            icon = BevestIcons.Scan
+                        )
+                        SecondaryButton(
+                            text = "Disconnect & Choose Another Vest",
+                            onClick = viewModel::disconnectAndRescan,
+                            icon = BevestIcons.Refresh
+                        )
+                    }
+
+                    // ── 3. Scan Physical QR Code ────────────────────────────────
+                    PairStep.SCAN_QR -> {
+                        Text(
+                            "Point your camera at the QR code printed on the physical vest. The system validates the Vest ID, Serial Number and MAC Address against both the Bluetooth connection and the Bevest database.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+
+                        Surface(
+                            shape = BevestShapes.card,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            QrScanner(onResult = viewModel::onScanned)
+                        }
+
+                        FormField(
+                            value = state.vestIdInput,
+                            onValueChange = viewModel::onVestIdInput,
+                            label = "Vest ID (Manual fallback)",
+                            error = state.vestIdError,
+                            helper = "Printed under the QR code",
+                            keyboardType = KeyboardType.Ascii,
+                            imeAction = ImeAction.Go,
+                            onImeAction = viewModel::manualValidateAndClaim,
+                        )
+
+                        PrimaryButton(
+                            text = "Verify & Claim Vest",
+                            onClick = viewModel::manualValidateAndClaim,
+                            loading = state.checking,
+                            loadingText = "Validating hardware…",
+                        )
+                        SecondaryButton(
+                            text = "Cancel & Choose Another Vest",
+                            onClick = viewModel::disconnectAndRescan,
+                            icon = BevestIcons.Refresh
+                        )
+                    }
+
+                    // ── 4. Wi-Fi Provisioning ───────────────────────────────────
+                    PairStep.PROVISION_WIFI -> {
+                        val keyboard = LocalSoftwareKeyboardController.current
+                        val focus = LocalFocusManager.current
+
+                        state.successMessage?.let { SuccessNote(it) }
+
+                        Text(
+                            "Configure the construction site Wi-Fi connection so the vest can transmit live telemetry to the Bevest Cloud.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+
+                        FormField(
+                            value = state.wifiSsid,
+                            onValueChange = viewModel::onWifiSsidInput,
+                            label = "Site Wi-Fi Network Name (SSID)",
+                            error = state.wifiSsidError,
+                            helper = "2.4 GHz network (e.g. Site-Office-WiFi)",
+                            keyboardType = KeyboardType.Text,
+                            imeAction = ImeAction.Next,
+                        )
+
+                        FormField(
+                            value = state.wifiPass,
+                            onValueChange = viewModel::onWifiPassInput,
+                            label = "Wi-Fi Password",
+                            error = state.wifiPassError,
+                            helper = "Minimum 8 characters (WPA/WPA2)",
+                            keyboardType = KeyboardType.Password,
+                            isPassword = true,
+                            imeAction = ImeAction.Done,
+                            onImeAction = {
+                                keyboard?.hide()
+                                focus.clearFocus()
+                                viewModel.sendWifiCredentials()
+                            },
+                        )
+
+                        state.bleStatusMsg?.takeIf { state.provisioningWifi }?.let {
+                            Text(
+                                text = it,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        if (state.wifiProvisionSuccess) {
+                            SuccessNote("✓ Wi-Fi credentials verified! Vest connected to \"${state.wifiSsid.trim()}\".")
+                            PrimaryButton(
+                                text = "Continue to Worker Assignment",
+                                onClick = viewModel::skipWifiAndProceed
+                            )
+                        } else {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(Spacing.sm),
+                            ) {
+                                PrimaryButton(
+                                    text = "Send Wi-Fi over Bluetooth",
+                                    onClick = {
+                                        keyboard?.hide()
+                                        focus.clearFocus()
+                                        viewModel.sendWifiCredentials()
+                                    },
+                                    loading = state.provisioningWifi,
+                                    loadingText = "Verifying Wi-Fi on Vest…",
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                SecondaryButton(
+                                    text = "Skip Wi-Fi Setup",
+                                    onClick = viewModel::skipWifiAndProceed,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
+                    }
+
+                    // ── 5. Select Worker ────────────────────────────────────────
+                    PairStep.SELECT_WORKER -> {
+                        Text(
+                            "Assign vest ${state.identifiedVestId ?: state.vestIdInput} to a worker now, or keep it available in the company directory:",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+
+                        SecondaryButton(
+                            text = "Save as Available (No Worker Assigned)",
+                            onClick = viewModel::finishWithoutWorker,
+                            icon = BevestIcons.Vests,
+                        )
+
+                        if (state.unassignedWorkers.isNotEmpty()) {
+                            Text(
+                                "Or assign immediately to an active worker:",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            state.unassignedWorkers.forEach { w ->
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = ComponentHeight.control)
+                                        .clip(BevestShapes.card)
+                                        .clickable { viewModel.selectWorker(w.workerId) },
+                                    shape = BevestShapes.card,
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                ) {
+                                    Row(
+                                        Modifier.padding(Spacing.lg),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(Spacing.md)
+                                    ) {
+                                        com.jtexpress.bevest.ui.common.WorkerAvatar(
+                                            name = w.fullName.ifBlank { w.workerId },
+                                            photoUrl = w.photoUrl,
+                                            size = 40.dp,
+                                        )
+                                        Column(Modifier.weight(1f)) {
+                                            Text(
+                                                w.fullName.ifBlank { w.workerId },
+                                                style = MaterialTheme.typography.titleSmall,
+                                            )
+                                            Text(
+                                                w.workerId,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
+                    // ── 6. Sensor Connection Test ───────────────────────────────
                     PairStep.CONNECTION_TEST -> {
                         Text(
-                            "Vest ${state.identifiedVestId} is now paired. Waiting for it to report " +
-                                "(it picks up a new pairing within 30 seconds) to confirm every sensor works. " +
-                                "Going back undoes the pairing.",
+                            "Reading telemetry from vest ${state.identifiedVestId ?: ""} to verify sensor reporting.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -644,24 +1749,53 @@ fun PairVestScreen(
                                 icon = BevestIcons.Refresh,
                             )
                             PrimaryButton(
-                                text = "Put vest in service",
-                                onClick = viewModel::confirmPairing,
+                                text = "Confirm & Finish Pairing",
+                                onClick = viewModel::confirmWorkerPairing,
                                 enabled = state.checks.allPass,
                                 loading = state.submitting,
                                 loadingText = "Saving…",
                             )
-                            if (!state.checks.allPass) {
-                                Text(
-                                    "Every sensor has to report before a vest can be paired — " +
-                                        "monitoring depends on all of them.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
                         }
                     }
 
-                    PairStep.DONE -> SuccessNote("Vest paired.")
+                    // ── 7. Done / Success Screen ────────────────────────────────
+                    PairStep.DONE -> {
+                        Surface(
+                            shape = BevestShapes.card,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                Modifier.padding(Spacing.xl),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(Spacing.md)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.CheckCircle,
+                                    contentDescription = null,
+                                    tint = LocalStatusPalette.current.normal,
+                                    modifier = Modifier.size(64.dp)
+                                )
+                                Text(
+                                    "✓ Vest Added to Company Directory!",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    "Smart Vest ${state.identifiedVestId ?: state.vestIdInput} is now active. Your company Administrator can now immediately see and manage this vest under System Management.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                                )
+                            }
+                        }
+
+                        PrimaryButton(
+                            text = "Back to Vest Directory",
+                            onClick = onDone
+                        )
+                    }
                 }
 
                 state.error?.let { ErrorNote(it) }
@@ -670,6 +1804,7 @@ fun PairVestScreen(
         }
     }
 }
+
 
 /** Segmented reflective band as a progress indicator. */
 @Composable

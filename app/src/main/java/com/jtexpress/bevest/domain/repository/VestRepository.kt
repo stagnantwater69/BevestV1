@@ -15,6 +15,20 @@ interface VestRepository {
 
     suspend fun registerVest(vestId: String): Outcome<Unit>
 
+    /**
+     * Claims a vest into the company directory after BLE + QR validation.
+     */
+    suspend fun claimVest(
+        vestId: String,
+        serialNumber: String,
+        macAddress: String,
+        claimedByUid: String,
+        claimedByName: String,
+        claimedByEmail: String,
+        companyId: String?,
+        siteId: String?,
+    ): Outcome<Unit>
+
     suspend fun setStatus(vestId: String, status: VestStatus): Outcome<Unit>
 
     /**
@@ -29,4 +43,15 @@ interface VestRepository {
     suspend fun replaceVest(oldVestId: String, newVestId: String, assignedBy: String): Outcome<Unit>
 
     fun observeAssignments(vestId: String): Flow<Outcome<List<VestAssignment>>>
+
+    /**
+     * Option 1 (Hybrid Cloud + BLE): Remotely sends new Wi-Fi credentials to an online vest via RTDB
+     * so it can switch networks immediately or pre-save credentials for the next construction site.
+     */
+    suspend fun updateVestWifiRemotely(vestId: String, ssid: String, pass: String): Outcome<Unit>
+
+    /**
+     * Remotely instructs an online vest to disconnect from its current Wi-Fi and enter BLE Pairing Mode.
+     */
+    suspend fun triggerVestBleModeRemotely(vestId: String): Outcome<Unit>
 }

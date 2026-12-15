@@ -7,31 +7,71 @@ import com.jtexpress.bevest.domain.model.SensorReading
 import com.jtexpress.bevest.domain.safety.ThresholdConfig
 
 private fun DataSnapshot.int(key: String): Int? =
-    child(key).getValue(Long::class.java)?.toInt() ?: child(key).getValue(Double::class.java)?.toInt()
+    when (val v = child(key).value) {
+        is Number -> v.toInt()
+        is String -> v.toIntOrNull() ?: v.toDoubleOrNull()?.toInt()
+        else -> null
+    }
 
 private fun DataSnapshot.dbl(key: String): Double? =
-    child(key).getValue(Double::class.java) ?: child(key).getValue(Long::class.java)?.toDouble()
+    when (val v = child(key).value) {
+        is Number -> v.toDouble()
+        is String -> v.toDoubleOrNull()
+        else -> null
+    }
 
-private fun DataSnapshot.str(key: String): String? = child(key).getValue(String::class.java)
-private fun DataSnapshot.bool(key: String): Boolean = child(key).getValue(Boolean::class.java) ?: false
+private fun DataSnapshot.str(key: String): String? =
+    child(key).value?.toString()?.takeIf { it.isNotBlank() && it != "null" }
+
+private fun DataSnapshot.bool(key: String): Boolean =
+    when (val v = child(key).value) {
+        is Boolean -> v
+        is Number -> v.toLong() > 0L
+        is String -> v.equals("true", ignoreCase = true) || v == "1"
+        else -> false
+    }
+
 private fun DataSnapshot.long(key: String): Long =
-    child(key).getValue(Long::class.java) ?: child(key).getValue(Double::class.java)?.toLong() ?: 0L
+    when (val v = child(key).value) {
+        is Number -> v.toLong()
+        is String -> v.toLongOrNull() ?: v.toDoubleOrNull()?.toLong() ?: 0L
+        else -> 0L
+    }
 
 /** Maps the agreed IoT payload (plan section 29). Confirm field names with the firmware team. */
 fun DataSnapshot.toSensorReading(workerId: String): SensorReading? {
     if (!exists()) return null
+    val rawOnline = bool("online")
+    val fall = bool("fallDetected")
+    val motion = MotionState.fromRaw(str("motionState"))
+    val response = SafetyResponseState.fromRaw(str("safetyResponse"))
+    val effectiveTimestamp = long("timestampServer").takeIf { it > 1_000_000_000_000L }
+        ?: long("timestamp").takeIf { it > 1_000_000_000_000L }
+        ?: long("lastSeenServer").takeIf { it > 1_000_000_000_000L }
+        ?: long("lastSeen").takeIf { it > 1_000_000_000_000L }
+        ?: if (rawOnline || fall || motion == MotionState.FALL_DETECTED || response != SafetyResponseState.NONE) {
+            System.currentTimeMillis()
+        } else {
+            0L
+        }
+    val rawLat = dbl("latitude") ?: dbl("gps_lat") ?: dbl("lat")
+    val rawLng = dbl("longitude") ?: dbl("gps_lng") ?: dbl("lng")
+    val hasValidCoords = rawLat != null && rawLng != null &&
+        (kotlin.math.abs(rawLat) > 0.0001 || kotlin.math.abs(rawLng) > 0.0001)
+
     return SensorReading(
         workerId = workerId,
         vestId = str("vestId").orEmpty(),
         heartRate = int("heartRate"),
         temperature = dbl("temperature"),
-        motionState = MotionState.fromRaw(str("motionState")),
-        fallDetected = bool("fallDetected"),
-        latitude = dbl("latitude"),
-        longitude = dbl("longitude"),
+        motionState = if (fall && motion != MotionState.FALL_DETECTED) MotionState.FALL_DETECTED else motion,
+        fallDetected = fall || motion == MotionState.FALL_DETECTED,
+        latitude = if (hasValidCoords) rawLat else null,
+        longitude = if (hasValidCoords) rawLng else null,
         batteryPercent = int("battery"),
-        safetyResponse = SafetyResponseState.fromRaw(str("safetyResponse")),
-        timestamp = long("timestamp"),
+        wifiRssi = int("wifiRssi") ?: int("rssi"),
+        safetyResponse = response,
+        timestamp = effectiveTimestamp,
         simulated = bool("simulated"),
     )
 }

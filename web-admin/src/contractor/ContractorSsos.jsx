@@ -8,6 +8,7 @@ import { secondaryAuth, db } from '../firebase';
 import { useContractorSsos, useContractorSites, siteLabel, STATUS_COLOR, initialsOf } from './contractorData';
 import { PageHeader, SearchBox, Badge, EmptyState, ErrorState, Skeleton } from './ui';
 import { logActivity } from '../activityLogger';
+import PhoneInput, { formatPhoneWithCountryCode } from '../PhoneInput';
 
 /**
  * Site Safety Officers directory for the contractor.
@@ -117,7 +118,9 @@ const ContractorSsos = ({ contractorId, onAdd, onOpen, onBack, backLabel = 'Dash
 
               <div className="ct-row-main">
                 <span className="ct-row-title">{sso.fullName || sso.email}</span>
-                <span className="ct-row-sub">{sso.email}</span>
+                <span className="ct-row-sub">
+                  {sso.email}{sso.phone ? ` · ${formatPhoneWithCountryCode(sso.phone)}` : ''}
+                </span>
                 <span className="ct-row-meta">
                   {siteLabel(sites, sso.siteId)}
                 </span>
@@ -237,7 +240,7 @@ export const AddSso = ({ contractorId, onDone }) => {
         firstName: formData.firstName.trim(),
         lastName: formData.lastName.trim(),
         email: formData.email.trim(),
-        phone: formData.phone.trim(),
+        phone: formatPhoneWithCountryCode(formData.phone),
         role: 'SSO',
         contractorId: contractorId,
         siteId: formData.siteId.trim() || null,
@@ -268,7 +271,7 @@ export const AddSso = ({ contractorId, onDone }) => {
         subtitle="New Site Safety Officer account for your project sites"
       />
 
-      <div className="add-user-card" style={{ maxWidth: '800px', margin: '0 auto' }}>
+      <div className="add-user-card add-sso-card">
         <form onSubmit={handleSubmit}>
           {/* Personal Name */}
           <div className="form-section-container">
@@ -304,13 +307,13 @@ export const AddSso = ({ contractorId, onDone }) => {
 
           <hr className="form-divider" />
 
-          {/* Contact Details */}
+          {/* Contact Details — Linear setup: Email on top, Phone number on bottom */}
           <div className="form-section-container">
             <div className="form-section-info">
               <h3>Contact</h3>
               <p>Used by the officer to sign in and receive critical alerts.</p>
             </div>
-            <div className="form-grid">
+            <div className="form-grid form-grid-linear">
               <div className="form-group-custom">
                 <label className="form-label">Email address *</label>
                 <input
@@ -324,12 +327,9 @@ export const AddSso = ({ contractorId, onDone }) => {
               </div>
               <div className="form-group-custom">
                 <label className="form-label">Phone number</label>
-                <input
-                  type="text"
-                  className="form-input"
-                  placeholder="+1 (555) 000-0000"
+                <PhoneInput
                   value={formData.phone}
-                  onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
+                  onChange={(phone) => setFormData({ ...formData, phone })}
                 />
               </div>
             </div>
@@ -343,7 +343,7 @@ export const AddSso = ({ contractorId, onDone }) => {
               <h3>Access & Assignment</h3>
               <p>Site assignment and initial login credentials.</p>
             </div>
-            <div className="form-grid">
+            <div className="form-grid form-grid-aligned">
               <div className="form-group-custom">
                 <label className="form-label">Assigned site ID</label>
                 <input
@@ -353,7 +353,7 @@ export const AddSso = ({ contractorId, onDone }) => {
                   value={formData.siteId}
                   onChange={(e) => setFormData({ ...formData, siteId: e.target.value })}
                 />
-                <span className="input-hint" style={{ margin: '0.25rem 0 0' }}>
+                <span className="input-hint" style={{ margin: '0.35rem 0 0' }}>
                   Can also be assigned or updated later
                 </span>
               </div>
@@ -377,7 +377,7 @@ export const AddSso = ({ contractorId, onDone }) => {
                     {formData.tempPassword ? <FiLock /> : <FiRefreshCw />}
                   </button>
                 </div>
-                <span className="input-hint" style={{ margin: '0.25rem 0 0' }}>
+                <span className="input-hint" style={{ margin: '0.35rem 0 0' }}>
                   They change this from their profile after signing in
                 </span>
               </div>

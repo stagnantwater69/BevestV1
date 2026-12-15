@@ -19,6 +19,8 @@ import com.jtexpress.bevest.utils.Outcome
 import com.jtexpress.bevest.utils.ServerClock
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -30,6 +32,7 @@ import javax.inject.Inject
 
 data class SsoDashboardState(
     val loading: Boolean = true,
+    val refreshing: Boolean = false,
     val error: String? = null,
     val noSite: Boolean = false,
     val workers: List<WorkerLive> = emptyList(),
@@ -118,6 +121,8 @@ class SsoDashboardViewModel @Inject constructor(
     val monitorHealth: StateFlow<MonitorHealth> = safetyWatcher.health
 
     private val siteId = MutableStateFlow<String?>(null)
+    private val refreshTrigger = MutableStateFlow(0L)
+    private val _refreshing = MutableStateFlow(false)
 
     /** Follows the officer's site, so a reassignment takes effect without a restart. */
     fun start(site: String?) {
@@ -129,21 +134,40 @@ class SsoDashboardViewModel @Inject constructor(
         if (site.isNullOrBlank()) flowOf(null) else shiftRepository.observeToday(site, clock)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
-    val state: StateFlow<SsoDashboardState> = siteId.flatMapLatest { site ->
-        if (site.isNullOrBlank()) {
-            flowOf(SsoDashboardState(loading = false, noSite = true))
-        } else {
-            val workersFlow = workerRepository.observeWorkers(contractorId = null, siteId = site)
-            val thresholdsFlow = settingsRepository.observeThresholds()
-            val alertsFlow = alertRepository.observeActiveAlerts(site)
+    fun refreshReadings() {
+        if (_refreshing.value) return
+        viewModelScope.launch {
+            _refreshing.value = true
+            try {
+                monitoringRepository.refreshReadings()
+            } catch (_: Exception) {}
+            refreshTrigger.value = System.currentTimeMillis()
+            delay(600)
+            _refreshing.value = false
+        }
+    }
 
-            workersFlow.flatMapLatest { workersOutcome ->
-                when (workersOutcome) {
-                    is Outcome.Failure -> flowOf(
-                        SsoDashboardState(loading = false, error = workersOutcome.error.message),
-                    )
-                    is Outcome.Success -> {
-                        val workers = workersOutcome.data
+    val state: StateFlow<SsoDashboardState> = combine(
+        siteId,
+        refreshTrigger,
+        _refreshing,
+    ) { site, _, isRefreshing ->
+        site to isRefreshing
+    }.flatMapLatest { (site, isRefreshing) ->
+        val workersFlow = workerRepository.observeWorkers(contractorId = null, siteId = site)
+        val thresholdsFlow = settingsRepository.observeThresholds()
+        val alertsFlow = alertRepository.observeActiveAlerts(site)
+
+        workersFlow.flatMapLatest { workersOutcome ->
+            when (workersOutcome) {
+                is Outcome.Failure -> flowOf(
+                    SsoDashboardState(loading = false, error = workersOutcome.error.message, refreshing = isRefreshing),
+                )
+                is Outcome.Success -> {
+                    val workers = workersOutcome.data
+                    if (site.isNullOrBlank() && workers.isEmpty()) {
+                        flowOf(SsoDashboardState(loading = false, noSite = true, refreshing = isRefreshing))
+                    } else {
                         val ids = workers.map { it.workerId }
                         combine(
                             monitoringRepository.observeReadings(ids),
@@ -155,15 +179,19 @@ class SsoDashboardViewModel @Inject constructor(
                             val alerts = (alertsOutcome as? Outcome.Success)?.data.orEmpty()
                             val live = workers.map { w ->
                                 val r = readings[w.workerId]
+                                val age = w.effectiveAge
                                 WorkerLive(
                                     worker = w,
                                     reading = r,
-                                    status = engine.evaluate(r, alerts, w.workerId, now),
+                                    status = engine.evaluate(r, alerts, w.workerId, now, age),
                                     stale = engine.isStale(r, now),
+                                    hrStatus = engine.evaluateHeartRate(r?.heartRate, age),
+                                    tempStatus = engine.evaluateTemperature(r?.temperature, age),
                                 )
                             }.sortedByDescending { it.status.severity }
                             SsoDashboardState(
                                 loading = false,
+                                refreshing = isRefreshing,
                                 workers = live,
                                 activeAlerts = alerts,
                             )

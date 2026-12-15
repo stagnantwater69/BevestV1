@@ -5,6 +5,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -16,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -34,11 +37,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.jtexpress.bevest.BuildConfig
 import com.jtexpress.bevest.ui.common.ErrorNote
 import com.jtexpress.bevest.domain.safety.MonitorHealth
 import com.jtexpress.bevest.domain.model.SafetyStatus
@@ -70,17 +74,6 @@ import com.jtexpress.bevest.utils.DateTimeUtils
 
 /**
  * The officer's home screen.
- *
- * Ordered strictly by the hierarchy in plan section 23 — active emergency, then the
- * site's overall verdict, then anything currently demanding attention, then the roster.
- *
- * Two things were deliberately removed from the previous version. The 2×2 grid of stat
- * tiles is gone, folded into [SiteStatusPanel], which interprets those same numbers
- * instead of just displaying them. The "Live site map" and "Alert history" shortcut
- * cards are gone too: both are bottom-navigation tabs, so the cards were spending the
- * most valuable space on the screen duplicating navigation the user already has. The
- * space they held now shows the active alerts themselves, which are not reachable from
- * anywhere else on this screen.
  */
 @Composable
 fun SsoDashboardScreen(
@@ -89,7 +82,6 @@ fun SsoDashboardScreen(
     onOpenAlert: (String) -> Unit,
     onOpenAlerts: () -> Unit,
     onOpenProfile: () -> Unit,
-    onOpenSimulator: () -> Unit,
     onOpenShiftCheck: () -> Unit,
     viewModel: SsoDashboardViewModel = hiltViewModel(),
 ) {
@@ -123,9 +115,20 @@ fun SsoDashboardScreen(
         title = "Safety dashboard",
         subtitle = user.siteId,
         actions = {
-            if (BuildConfig.DEBUG) {
-                IconButton(onClick = onOpenSimulator) {
-                    Icon(BevestIcons.Simulator, contentDescription = "Reading simulator")
+            IconButton(
+                onClick = viewModel::refreshReadings,
+                enabled = !state.refreshing,
+            ) {
+                if (state.refreshing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                    )
+                } else {
+                    Icon(
+                        imageVector = BevestIcons.Refresh,
+                        contentDescription = "Refresh live readings",
+                    )
                 }
             }
             ProfileAction(user, onClick = onOpenProfile)
@@ -369,6 +372,7 @@ private fun StatusGroupSheet(
  * A worker in a list: avatar ringed with their status color, name, ID, live vitals,
  * freshness, and a status chip. Recognition first, detail second.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun WorkerLiveRow(
     live: WorkerLive,
@@ -399,7 +403,9 @@ fun WorkerLiveRow(
         shadowElevation = Elevation.card,
     ) {
         Row(
-            Modifier.padding(Spacing.lg),
+            Modifier
+                .fillMaxWidth()
+                .padding(Spacing.lg),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Spacing.md),
         ) {
@@ -410,41 +416,67 @@ fun WorkerLiveRow(
             )
             Column(
                 Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Text(
-                    live.worker.fullName.ifBlank { live.worker.workerId },
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
                 ) {
-                    // The vitals are measured first at their natural width and the ID
-                    // takes what is left, ellipsising if it must. Without the weight a
-                    // long worker ID starves the vitals instead: they get squeezed to a
-                    // few pixels, wrap one character per line, and blow the row's height
-                    // out while showing nothing.
-                    Text(
-                        live.worker.workerId,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
-                    )
-                    live.reading?.heartRate?.let { hr ->
-                        VitalInline(BevestIcons.HeartRate, "$hr")
+                    Column(
+                        Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            live.worker.fullName.ifBlank { live.worker.workerId },
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.md),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                live.worker.workerId,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                            )
+                            live.reading?.heartRate?.let { hr ->
+                                val hrTint = when (live.hrStatus) {
+                                    SafetyStatus.DANGER, SafetyStatus.EMERGENCY -> palette.danger
+                                    SafetyStatus.WARNING -> palette.warning
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                                VitalInline(
+                                    icon = BevestIcons.HeartRate,
+                                    value = "$hr",
+                                    tint = hrTint,
+                                    bold = live.hrStatus != SafetyStatus.NORMAL,
+                                )
+                            }
+                            live.reading?.temperature?.let { t ->
+                                val tempTint = when (live.tempStatus) {
+                                    SafetyStatus.DANGER, SafetyStatus.EMERGENCY -> palette.danger
+                                    SafetyStatus.WARNING -> palette.warning
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                                VitalInline(
+                                    icon = BevestIcons.Temperature,
+                                    value = "%.1f°".format(t),
+                                    tint = tempTint,
+                                    bold = live.tempStatus != SafetyStatus.NORMAL,
+                                )
+                            }
+                        }
                     }
-                    live.reading?.temperature?.let { t ->
-                        VitalInline(BevestIcons.Temperature, "%.1f°".format(t))
-                    }
+                    StatusChip(live.status, compact = true)
                 }
                 LastUpdatedLabel(live.lastUpdate, live.stale)
             }
-            StatusChip(live.status, compact = true)
         }
     }
 }
@@ -453,6 +485,8 @@ fun WorkerLiveRow(
 private fun VitalInline(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     value: String,
+    tint: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    bold: Boolean = false,
 ) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
@@ -461,15 +495,14 @@ private fun VitalInline(
         Icon(
             icon,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            tint = tint,
             modifier = Modifier.size(IconSize.inline),
         )
         Text(
             value,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            // A vital is short and must never wrap; if space runs out it should be
-            // clipped as a unit rather than stacked one character per line.
+            color = tint,
+            fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
             maxLines = 1,
             softWrap = false,
         )

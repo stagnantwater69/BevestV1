@@ -6,6 +6,7 @@ import {
   useContractorSsos, useContractorSites, siteLabel, STATUS_COLOR, initialsOf,
 } from './contractorData';
 import { PageHeader, Badge, EmptyState, ErrorState, Skeleton } from './ui';
+import PhoneInput, { formatPhoneWithCountryCode } from '../PhoneInput';
 
 /**
  * Site Safety Officer profile for the contractor.
@@ -88,7 +89,7 @@ const SsoProfile = ({ contractorId, uid, workers, onBack }) => {
       await updateDoc(doc(db, 'users', sso.uid), {
         firstName: form.firstName.trim(),
         lastName: form.lastName.trim(),
-        phone: form.phone.trim(),
+        phone: formatPhoneWithCountryCode(form.phone),
         siteId: form.siteId ? form.siteId.trim() : null,
       });
       setEditing(false);
@@ -149,12 +150,10 @@ const SsoProfile = ({ contractorId, uid, workers, onBack }) => {
               </div>
               <div className="form-group-custom">
                 <label className="form-label" htmlFor="ct-sso-phone">Phone number</label>
-                <input
+                <PhoneInput
                   id="ct-sso-phone"
-                  className="form-input"
-                  placeholder="+1 (555) 000-0000"
                   value={form.phone}
-                  onChange={(e) => setForm({ ...form, phone: e.target.value })}
+                  onChange={(phone) => setForm({ ...form, phone })}
                 />
               </div>
               <div className="form-group-custom" style={{ gridColumn: '1 / -1' }}>
@@ -232,7 +231,7 @@ const SsoProfile = ({ contractorId, uid, workers, onBack }) => {
         </div>
         <div className="ct-sso-details">
           <div className="ct-sso-detail"><FiMail /> {sso.email || '—'}</div>
-          <div className="ct-sso-detail"><FiPhone /> {sso.phone || 'No phone number'}</div>
+          <div className="ct-sso-detail"><FiPhone /> {formatPhoneWithCountryCode(sso.phone) || 'No phone number'}</div>
           <div className="ct-sso-detail">
             <FiMapPin />
             <span id="ct-sso-site-name">
@@ -278,7 +277,7 @@ const SsoProfile = ({ contractorId, uid, workers, onBack }) => {
               </div>
               <div className="ct-row-main">
                 <span className="ct-row-title">{w.fullName}</span>
-                <span className="ct-row-sub">Worker ID: {w.id}{w.phone ? ` · ${w.phone}` : ''}</span>
+                <span className="ct-row-sub">Worker ID: {w.id}{w.phone ? ` · ${formatPhoneWithCountryCode(w.phone)}` : ''}</span>
               </div>
               <Badge
                 text={w.active ? 'Active' : 'Inactive'}

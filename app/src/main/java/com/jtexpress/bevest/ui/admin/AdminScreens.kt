@@ -236,7 +236,7 @@ private fun MaintenanceBanner() {
                 horizontalArrangement = Arrangement.spacedBy(Spacing.md),
             ) {
                 Icon(
-                    BevestIcons.Simulator,
+                    BevestIcons.Maintenance,
                     contentDescription = null,
                     tint = palette.warning,
                     modifier = Modifier.size(IconSize.large),
@@ -382,7 +382,7 @@ fun AdminUsersScreen(
                         items(state.visible, key = { it.uid }) { u ->
                             PersonRow(
                                 name = u.fullName.ifBlank { u.email },
-                                email = u.email,
+                                email = u.email + if (u.phone.isNotBlank()) " · ${u.phone}" else "",
                                 supporting = u.role.label(),
                                 active = u.active,
                                 trailing = {

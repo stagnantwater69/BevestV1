@@ -19,10 +19,16 @@ import com.jtexpress.bevest.domain.model.Vest
 import com.jtexpress.bevest.domain.model.VestAssignment
 import com.jtexpress.bevest.domain.model.VestStatus
 import com.jtexpress.bevest.domain.model.Worker
+import com.jtexpress.bevest.domain.model.calculateAgeFromBirthdate
+import com.jtexpress.bevest.utils.Validators
 
 private fun DocumentSnapshot.str(key: String): String = getString(key).orEmpty()
 private fun DocumentSnapshot.strOrNull(key: String): String? = getString(key)
-private fun DocumentSnapshot.int(key: String): Int? = getLong(key)?.toInt()
+private fun DocumentSnapshot.int(key: String): Int? = when (val v = get(key)) {
+    is Number -> v.toInt()
+    is String -> v.toIntOrNull()
+    else -> null
+}
 private fun DocumentSnapshot.dbl(key: String): Double? = getDouble(key)
 private fun DocumentSnapshot.bool(key: String, default: Boolean = false): Boolean = getBoolean(key) ?: default
 private fun DocumentSnapshot.millis(key: String): Long? = when (val v = get(key)) {
@@ -37,7 +43,7 @@ fun DocumentSnapshot.toUser(): User = User(
     firstName = str("firstName"),
     lastName = str("lastName"),
     email = str("email"),
-    phone = str("phone"),
+    phone = Validators.formatPhoneWithCountryCode(str("phone")),
     role = UserRole.fromRaw(strOrNull("role")),
     contractorId = strOrNull("contractorId"),
     siteId = strOrNull("siteId"),
@@ -84,32 +90,69 @@ private fun Map<*, *>.toSubscription(createdAt: Long?): Subscription? {
     )
 }
 
-fun DocumentSnapshot.toWorker(): Worker = Worker(
-    workerId = id,
-    firstName = str("firstName"),
-    lastName = str("lastName"),
-    phone = str("phone"),
-    photoUrl = strOrNull("photoUrl"),
-    contractorId = strOrNull("contractorId"),
-    siteId = strOrNull("siteId"),
-    assignedVestId = strOrNull("assignedVestId"),
-    currentStatus = SafetyStatus.fromRaw(strOrNull("currentStatus")),
-    active = bool("active", true),
-)
+fun DocumentSnapshot.toWorker(): Worker {
+    val bday = strOrNull("birthday")
+    val savedAge = int("age") ?: calculateAgeFromBirthdate(bday)
+    return Worker(
+        workerId = id,
+        firstName = str("firstName"),
+        lastName = str("lastName"),
+        phone = Validators.formatPhoneWithCountryCode(str("phone")),
+        birthday = bday,
+        age = savedAge,
+        floorNumber = strOrNull("floorNumber")?.takeIf { it.isNotBlank() },
+        jobPosition = strOrNull("jobPosition")?.takeIf { it.isNotBlank() },
+        photoUrl = strOrNull("photoUrl"),
+        contractorId = strOrNull("contractorId"),
+        siteId = strOrNull("siteId"),
+        assignedVestId = strOrNull("assignedVestId"),
+        currentStatus = SafetyStatus.fromRaw(strOrNull("currentStatus")),
+        active = bool("active", true),
+    )
+}
 
-fun DocumentSnapshot.toVest(): Vest = Vest(
-    vestId = id,
-    assignedWorkerId = strOrNull("assignedWorkerId"),
-    status = VestStatus.fromRaw(strOrNull("status")),
-    batteryPercent = int("battery"),
-    online = bool("online"),
-    lastSeen = millis("lastSeen"),
-)
+fun DocumentSnapshot.toVest(): Vest {
+    val rawOnline = bool("online")
+    val lastSeen = millis("lastSeen")
+    // Freshness check: must have communicated within the last 45 seconds to be considered active online
+    val diff = if (lastSeen != null) System.currentTimeMillis() - lastSeen else Long.MAX_VALUE
+    val isRecentlySeen = lastSeen != null && (lastSeen > 100_000_000_000L) && diff <= 45_000L && diff >= -120_000L
+    val isOnline = rawOnline && isRecentlySeen
+    val rawStatus = VestStatus.fromRaw(strOrNull("status"))
+    val assignedWorker = strOrNull("assignedWorkerId")?.takeIf { it.isNotBlank() }
+    val inDir = bool("inCompanyDirectory")
+    
+    val effectiveStatus = when {
+        rawStatus == VestStatus.MAINTENANCE -> VestStatus.MAINTENANCE
+        isOnline && assignedWorker != null -> VestStatus.ACTIVE
+        isOnline -> VestStatus.AVAILABLE
+        assignedWorker != null -> VestStatus.ASSIGNED
+        else -> VestStatus.OFFLINE
+    }
+    return Vest(
+        vestId = id,
+        assignedWorkerId = assignedWorker,
+        status = effectiveStatus,
+        batteryPercent = int("battery"),
+        online = isOnline,
+        lastSeen = lastSeen ?: 0L,
+        inCompanyDirectory = inDir,
+        companyId = strOrNull("companyId"),
+        siteId = strOrNull("siteId"),
+        macAddress = strOrNull("macAddress"),
+        serialNumber = strOrNull("serialNumber") ?: strOrNull("esp32Serial"),
+        wifiSsid = strOrNull("wifiSsid"),
+        wifiRssi = int("wifiRssi") ?: int("rssi"),
+    )
+}
 
 fun DocumentSnapshot.toAlert(): Alert = Alert(
     alertId = id,
     workerId = str("workerId"),
     vestId = str("vestId"),
+    siteId = strOrNull("siteId")?.takeIf { it.isNotBlank() },
+    siteName = strOrNull("siteName")?.takeIf { it.isNotBlank() },
+    floorNumber = strOrNull("floorNumber")?.takeIf { it.isNotBlank() },
     type = AlertType.fromRaw(strOrNull("type")),
     severity = AlertSeverity.fromRaw(strOrNull("severity")),
     status = AlertStatus.fromRaw(strOrNull("status")),
@@ -121,10 +164,10 @@ fun DocumentSnapshot.toAlert(): Alert = Alert(
     unansweredAt = millis("unansweredAt"),
     resolvedAt = millis("resolvedAt"),
     resolvedBy = strOrNull("resolvedBy"),
-    siteId = strOrNull("siteId"),
     incidentId = strOrNull("incidentId"),
     simulated = getBoolean("simulated") == true,
     autoResolve = getBoolean("autoResolve") == true,
+    resolutionNotes = strOrNull("resolutionNotes"),
 )
 
 fun DocumentSnapshot.toShift(): Shift = Shift(
@@ -139,22 +182,33 @@ fun DocumentSnapshot.toShift(): Shift = Shift(
     issues = (get("issues") as? List<*>)?.filterIsInstance<String>().orEmpty(),
 )
 
-fun DocumentSnapshot.toIncident(): Incident = Incident(
-    incidentId = id,
-    workerId = str("workerId"),
-    vestId = str("vestId"),
-    alertId = strOrNull("alertId"),
-    type = AlertType.fromRaw(strOrNull("type")),
-    severity = AlertSeverity.fromRaw(strOrNull("severity")),
-    heartRate = int("heartRate"),
-    temperature = dbl("temperature"),
-    latitude = dbl("latitude"),
-    longitude = dbl("longitude"),
-    createdAt = millis("createdAt") ?: 0L,
-    outcome = strOrNull("outcome"),
-    resolutionNotes = strOrNull("resolutionNotes"),
-    resolvedBy = strOrNull("resolvedBy"),
-)
+fun DocumentSnapshot.toIncident(): Incident {
+    val rawNotes = strOrNull("resolutionNotes")?.takeIf { it.isNotBlank() }
+    val rawOutcome = strOrNull("outcome")?.takeIf { it.isNotBlank() }
+    val isResolvedStatus = strOrNull("status")?.equals("RESOLVED", ignoreCase = true) == true || millis("resolvedAt") != null
+    val effectiveNotes = rawNotes ?: rawOutcome ?: if (isResolvedStatus) "Resolved" else null
+    val effectiveOutcome = rawOutcome ?: rawNotes ?: if (isResolvedStatus) "Resolved" else null
+
+    return Incident(
+        incidentId = id,
+        workerId = str("workerId"),
+        vestId = str("vestId"),
+        alertId = strOrNull("alertId"),
+        siteId = strOrNull("siteId")?.takeIf { it.isNotBlank() },
+        siteName = strOrNull("siteName")?.takeIf { it.isNotBlank() },
+        floorNumber = strOrNull("floorNumber")?.takeIf { it.isNotBlank() },
+        type = AlertType.fromRaw(strOrNull("type")),
+        severity = AlertSeverity.fromRaw(strOrNull("severity")),
+        heartRate = int("heartRate"),
+        temperature = dbl("temperature"),
+        latitude = dbl("latitude"),
+        longitude = dbl("longitude"),
+        createdAt = millis("createdAt") ?: 0L,
+        outcome = effectiveOutcome,
+        resolutionNotes = effectiveNotes,
+        resolvedBy = strOrNull("resolvedBy"),
+    )
+}
 
 fun DocumentSnapshot.toProjectSite(): ProjectSite = ProjectSite(
     projectId = id,

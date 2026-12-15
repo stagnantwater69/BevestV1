@@ -1,9 +1,37 @@
 package com.jtexpress.bevest.domain.model
 
+import java.util.Calendar
+
 /**
  * Domain models — clean Kotlin types used by the UI and business logic.
  * Firebase DTOs and their mappers live in the data layer, not here.
  */
+
+fun calculateAgeFromBirthdate(birthdate: String?): Int? {
+    val raw = birthdate?.trim()?.takeIf { it.isNotBlank() } ?: return null
+    val parts = raw.split("-", "/")
+    if (parts.size != 3) return null
+    val (year, month, day) = if (parts[0].length == 4) {
+        Triple(parts[0].toIntOrNull(), parts[1].toIntOrNull(), parts[2].toIntOrNull())
+    } else if (parts[2].length == 4) {
+        Triple(parts[2].toIntOrNull(), parts[0].toIntOrNull(), parts[1].toIntOrNull())
+    } else {
+        return null
+    }
+    if (year == null || month == null || day == null) return null
+    if (year < 1900 || month !in 1..12 || day !in 1..31) return null
+
+    val today = Calendar.getInstance()
+    val currentYear = today.get(Calendar.YEAR)
+    val currentMonth = today.get(Calendar.MONTH) + 1
+    val currentDay = today.get(Calendar.DAY_OF_MONTH)
+
+    var age = currentYear - year
+    if (currentMonth < month || (currentMonth == month && currentDay < day)) {
+        age -= 1
+    }
+    return age.takeIf { it in 0..120 }
+}
 
 data class User(
     val uid: String = "",
@@ -23,11 +51,32 @@ data class User(
     val fullName: String get() = listOf(firstName, lastName).filter { it.isNotBlank() }.joinToString(" ")
 }
 
+val WORKER_JOB_POSITIONS = listOf(
+    "General Laborer",
+    "Carpenter",
+    "Electrician",
+    "Mason",
+    "Plumber",
+    "Welder",
+    "Steelman / Rebar Worker",
+    "Painter",
+    "Heavy Equipment Operator",
+    "Scaffolder",
+    "Foreman",
+    "Site Engineer",
+    "Safety Assistant",
+    "Other",
+)
+
 data class Worker(
     val workerId: String = "",
     val firstName: String = "",
     val lastName: String = "",
     val phone: String = "",
+    val birthday: String? = null,
+    val age: Int? = null,
+    val floorNumber: String? = null,
+    val jobPosition: String? = null,
     val photoUrl: String? = null,
     val contractorId: String? = null,
     val siteId: String? = null,
@@ -36,6 +85,7 @@ data class Worker(
     val active: Boolean = true,
 ) {
     val fullName: String get() = listOf(firstName, lastName).filter { it.isNotBlank() }.joinToString(" ")
+    val effectiveAge: Int? get() = age ?: calculateAgeFromBirthdate(birthday)
 }
 
 data class Vest(
@@ -45,6 +95,13 @@ data class Vest(
     val batteryPercent: Int? = null,
     val online: Boolean = false,
     val lastSeen: Long? = null,
+    val inCompanyDirectory: Boolean = false,
+    val companyId: String? = null,
+    val siteId: String? = null,
+    val macAddress: String? = null,
+    val serialNumber: String? = null,
+    val wifiSsid: String? = null,
+    val wifiRssi: Int? = null,
 )
 
 data class SensorReading(
@@ -57,16 +114,26 @@ data class SensorReading(
     val latitude: Double? = null,
     val longitude: Double? = null,
     val batteryPercent: Int? = null,
+    val wifiRssi: Int? = null,
     val safetyResponse: SafetyResponseState = SafetyResponseState.NONE,
     val timestamp: Long = 0L,
     /** Written by the in-app simulator, which raises and escalates its own alerts. */
     val simulated: Boolean = false,
 )
 
+data class VitalLogEntry(
+    val timestamp: Long = 0L,
+    val heartRate: Int? = null,
+    val temperature: Double? = null,
+)
+
 data class Alert(
     val alertId: String = "",
     val workerId: String = "",
     val vestId: String = "",
+    val siteId: String? = null,
+    val siteName: String? = null,
+    val floorNumber: String? = null,
     val type: AlertType = AlertType.VEST_OFFLINE,
     val severity: AlertSeverity = AlertSeverity.WARNING,
     val status: AlertStatus = AlertStatus.ACTIVE,
@@ -80,11 +147,11 @@ data class Alert(
     val unansweredAt: Long? = null,
     val resolvedAt: Long? = null,
     val resolvedBy: String? = null,
-    val siteId: String? = null,
     val incidentId: String? = null,
     val simulated: Boolean = false,
     /** Opened by the safety engine for a condition that can clear on its own (vest offline, a warning). */
     val autoResolve: Boolean = false,
+    val resolutionNotes: String? = null,
 )
 
 data class Incident(
@@ -92,6 +159,9 @@ data class Incident(
     val workerId: String = "",
     val vestId: String = "",
     val alertId: String? = null,
+    val siteId: String? = null,
+    val siteName: String? = null,
+    val floorNumber: String? = null,
     val type: AlertType = AlertType.VEST_OFFLINE,
     val severity: AlertSeverity = AlertSeverity.DANGER,
     val heartRate: Int? = null,
