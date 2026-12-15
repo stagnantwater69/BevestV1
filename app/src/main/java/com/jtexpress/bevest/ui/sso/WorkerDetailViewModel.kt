@@ -16,6 +16,7 @@ import com.jtexpress.bevest.domain.safety.AgeVitalThreshold
 import com.jtexpress.bevest.domain.safety.SafetyStatusEngine
 import com.jtexpress.bevest.domain.safety.SafetyWatcher
 import com.jtexpress.bevest.utils.Outcome
+import com.jtexpress.bevest.utils.ServerClock
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -59,6 +60,7 @@ class WorkerDetailViewModel @Inject constructor(
     private val monitoringRepository: MonitoringRepository,
     private val settingsRepository: SettingsRepository,
     private val alertRepository: AlertRepository,
+    private val clock: ServerClock,
     private val safetyWatcher: SafetyWatcher,
 ) : ViewModel() {
 
@@ -69,6 +71,7 @@ class WorkerDetailViewModel @Inject constructor(
     private var ackResetJob: Job? = null
 
     private val heartRateHistory = MutableStateFlow<List<Int>>(emptyList())
+    private var lastSampleAt = 0L
 
     private val metaFlow = combine(
         actionMessage,
@@ -96,7 +99,11 @@ class WorkerDetailViewModel @Inject constructor(
                 )
                 is Outcome.Success -> combine(
                     monitoringRepository.observeReading(workerId).onEach { reading ->
-                        reading?.heartRate?.let { hr ->
+                        // One sample per vest reading: the node also changes when an
+                        // officer sets safetyResponse, which is not a new heartbeat.
+                        val hr = reading?.heartRate
+                        if (hr != null && reading.timestamp != lastSampleAt) {
+                            lastSampleAt = reading.timestamp
                             heartRateHistory.update { (it + hr).takeLast(HISTORY_SIZE) }
                         }
                         if (reading?.safetyResponse == SafetyResponseState.ACKNOWLEDGED) {
@@ -117,7 +124,7 @@ class WorkerDetailViewModel @Inject constructor(
                     metaFlow,
                 ) { reading, thresholds, alertsOutcome, vitalLogs, (message, history, countdown) ->
                     val engine = SafetyStatusEngine(thresholds)
-                    val now = System.currentTimeMillis()
+                    val now = clock.now()
                     val worker = workerOutcome.data
                     val age = worker.effectiveAge
                     WorkerDetailState(

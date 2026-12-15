@@ -41,6 +41,14 @@ import kotlinx.coroutines.tasks.await
 import javax.inject.Inject
 import javax.inject.Singleton
 
+/** Whether the phone-side safety engine can currently see the site. */
+sealed interface MonitorHealth {
+    data object Idle : MonitorHealth
+    data object Ok : MonitorHealth
+    /** A stream is failing and being retried: alerts may be late until it recovers. */
+    data class Degraded(val reason: String) : MonitorHealth
+}
+
 data class FallPopupState(
     val alert: Alert,
     val workerName: String,
@@ -111,6 +119,9 @@ class SafetyWatcher @Inject constructor(
     private val _fallPopup = MutableStateFlow<FallPopupState?>(null)
     val fallPopup: StateFlow<FallPopupState?> = _fallPopup.asStateFlow()
 
+    private val _health = MutableStateFlow<MonitorHealth>(MonitorHealth.Idle)
+    val health: StateFlow<MonitorHealth> = _health.asStateFlow()
+
     private suspend fun resolveSiteName(siteId: String?): String? {
         val clean = siteId?.trim()?.takeIf { it.isNotBlank() } ?: return null
         siteNamesCache[clean]?.let { return it }
@@ -135,6 +146,7 @@ class SafetyWatcher @Inject constructor(
         jobs = emptyList()
         isStarted = false
         watchingSite = null
+        _health.value = MonitorHealth.Idle
         notified.clear()
         lastHandledFallTimestamp.clear()
         currentlyFalling.clear()
@@ -223,6 +235,10 @@ class SafetyWatcher @Inject constructor(
         val targetSite = siteId?.takeIf { it.isNotBlank() }
         workerRepository.observeWorkers(contractorId = null, siteId = targetSite)
             .flatMapLatest { outcome ->
+                _health.value = when (outcome) {
+                    is Outcome.Failure -> MonitorHealth.Degraded(outcome.error.message)
+                    is Outcome.Success -> MonitorHealth.Ok
+                }
                 val workers = (outcome as? Outcome.Success)?.data.orEmpty()
                 if (workers.isEmpty()) return@flatMapLatest flowOf(null)
                 combine(

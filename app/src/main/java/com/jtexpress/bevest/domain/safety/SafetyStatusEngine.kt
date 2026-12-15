@@ -112,9 +112,9 @@ class SafetyStatusEngine(
         val unanswered = mine
             .filter { it.status == AlertStatus.ACTIVE }
             .map { if (it.severity == AlertSeverity.EMERGENCY) SafetyStatus.EMERGENCY else SafetyStatus.DANGER }
-            .maxByOrNull { severityRank(it) }
+            .maxByOrNull { it.severity }
         if (unanswered != null) {
-            return if (severityRank(unanswered) > severityRank(live)) unanswered else live
+            return if (unanswered.severity > live.severity) unanswered else live
         }
         if (mine.any { it.status == AlertStatus.ACKNOWLEDGED }) {
             return if (reading?.safetyResponse == SafetyResponseState.EMERGENCY_REQUESTED &&

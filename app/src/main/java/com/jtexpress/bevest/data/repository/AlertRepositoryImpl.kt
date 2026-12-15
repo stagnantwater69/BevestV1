@@ -5,6 +5,8 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import com.jtexpress.bevest.data.firebase.FirebasePaths
+import com.jtexpress.bevest.data.firebase.retryForever
+import com.jtexpress.bevest.data.firebase.retryReporting
 import com.jtexpress.bevest.data.firebase.snapshots
 import com.jtexpress.bevest.data.firebase.toAppError
 import com.jtexpress.bevest.data.mapper.toAlert
@@ -18,7 +20,6 @@ import com.jtexpress.bevest.domain.repository.AlertRepository
 import com.jtexpress.bevest.utils.AppError
 import com.jtexpress.bevest.utils.Outcome
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
@@ -50,7 +51,7 @@ class AlertRepositoryImpl @Inject constructor(
                 }
                 Outcome.Success(filtered) as Outcome<List<Alert>>
             }
-            .catch { emit(Outcome.Failure(it.toAppError())) }
+            .retryReporting()
     }
 
     override fun observeContractorActiveAlerts(contractorId: String): Flow<Outcome<List<Alert>>> =
@@ -63,7 +64,7 @@ class AlertRepositoryImpl @Inject constructor(
                     qs.documents.map { it.toAlert() }.sortedByDescending { it.createdAt },
                 ) as Outcome<List<Alert>>
             }
-            .catch { emit(Outcome.Failure(it.toAppError())) }
+            .retryReporting()
 
     override fun observeAlertHistory(siteId: String?, limit: Long): Flow<Outcome<List<Alert>>> {
         val targetSite = siteId?.trim()?.takeIf { it.isNotBlank() }
@@ -81,7 +82,7 @@ class AlertRepositoryImpl @Inject constructor(
                 }
                 Outcome.Success(filtered) as Outcome<List<Alert>>
             }
-            .catch { emit(Outcome.Failure(it.toAppError())) }
+            .retryReporting()
     }
 
     override fun observeAlert(alertId: String): Flow<Outcome<Alert>> =
@@ -90,17 +91,35 @@ class AlertRepositoryImpl @Inject constructor(
                 if (snap.exists()) Outcome.Success(snap.toAlert())
                 else Outcome.Failure(AppError.NotFound("This alert no longer exists."))
             }
-            .catch { emit(Outcome.Failure(it.toAppError())) }
+            .retryReporting()
 
     override suspend fun acknowledgeAlert(alertId: String, byUserId: String): Outcome<Unit> = try {
-        alerts.document(alertId).update(
-            mapOf(
-                "status" to AlertStatus.ACKNOWLEDGED.name,
-                "acknowledgedAt" to FieldValue.serverTimestamp(),
-                "acknowledgedBy" to byUserId,
-            ),
-        ).await()
-        Outcome.Success(Unit)
+        val ref = alerts.document(alertId)
+        val acknowledged = firestore.runTransaction { tx ->
+            // Only an unanswered alert can be acknowledged — never reopen a resolved one.
+            if (AlertStatus.fromRaw(tx.get(ref).getString("status")) != AlertStatus.ACTIVE) {
+                return@runTransaction false
+            }
+            // Stored with the alert so every officer sees who has it, without needing to
+            // read each other's profiles.
+            val me = tx.get(firestore.collection(FirebasePaths.USERS).document(byUserId))
+            val name = listOfNotNull(me.getString("firstName"), me.getString("lastName"))
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
+                .ifBlank { me.getString("email") ?: "An officer" }
+            tx.update(
+                ref,
+                mapOf(
+                    "status" to AlertStatus.ACKNOWLEDGED.name,
+                    "acknowledgedAt" to FieldValue.serverTimestamp(),
+                    "acknowledgedBy" to byUserId,
+                    "acknowledgedByName" to name,
+                ),
+            )
+            true
+        }.await()
+        if (acknowledged) Outcome.Success(Unit)
+        else Outcome.Failure(AppError.Validation("This alert has already been handled."))
     } catch (e: Exception) {
         Outcome.Failure(e.toAppError())
     }
@@ -199,7 +218,7 @@ class AlertRepositoryImpl @Inject constructor(
         }
         val alertsFlow = alertQuery.snapshots()
             .map { qs -> qs.documents.associate { it.id to it.toAlert() } }
-            .catch { emit(emptyMap()) }
+            .retryForever { emit(emptyMap()) }
 
         return combine(incQuery.snapshots(), alertsFlow) { qs, alertsById ->
             val list = qs.documents.map { doc ->
@@ -222,13 +241,13 @@ class AlertRepositoryImpl @Inject constructor(
                 }
             }
             Outcome.Success(list) as Outcome<List<Incident>>
-        }.catch { emit(Outcome.Failure(it.toAppError())) }
+        }.retryReporting()
     }
 
     override fun observeIncident(incidentId: String): Flow<Outcome<Incident>> {
         val alertFlow = alerts.document(incidentId).snapshots()
             .map { if (it.exists()) it.toAlert() else null }
-            .catch { emit(null) }
+            .retryForever { emit(null) }
 
         return combine(incidents.document(incidentId).snapshots(), alertFlow) { snap, directAlert ->
             if (!snap.exists()) {
@@ -256,7 +275,7 @@ class AlertRepositoryImpl @Inject constructor(
                     Outcome.Success(inc.copy(floorNumber = effectiveFloor))
                 }
             }
-        }.catch { emit(Outcome.Failure(it.toAppError())) }
+        }.retryReporting()
     }
 
     override suspend fun resolveIncident(

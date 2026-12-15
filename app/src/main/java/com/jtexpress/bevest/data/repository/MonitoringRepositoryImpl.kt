@@ -4,6 +4,7 @@ import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.firestore.FirebaseFirestore
 import com.jtexpress.bevest.data.firebase.FirebasePaths
+import com.jtexpress.bevest.data.firebase.retryForever
 import com.jtexpress.bevest.data.firebase.snapshots
 import com.jtexpress.bevest.data.firebase.toAppError
 import com.jtexpress.bevest.data.firebase.valueEvents
@@ -23,7 +24,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -515,11 +515,11 @@ class MonitoringRepositoryImpl @Inject constructor(
             firestore.collection(FirebasePaths.WORKERS).document(workerId).snapshots()
                 .map<com.google.firebase.firestore.DocumentSnapshot, com.google.firebase.firestore.DocumentSnapshot?> { it }
                 .onStart { emit(null) }
-                .catch { emit(null) },
+                .retryForever { emit(null) },
             firestore.collection(FirebasePaths.VESTS).snapshots()
                 .map<com.google.firebase.firestore.QuerySnapshot, com.google.firebase.firestore.QuerySnapshot?> { it }
                 .onStart { emit(null) }
-                .catch { emit(null) },
+                .retryForever { emit(null) },
             observeRtdbBundle(),
             safetyResponseOverride,
         ) { workerSnap, vestsSnap, rtdb, overrideMap ->
@@ -573,11 +573,11 @@ class MonitoringRepositoryImpl @Inject constructor(
         val workersFlow = firestore.collection(FirebasePaths.WORKERS).snapshots()
             .map<com.google.firebase.firestore.QuerySnapshot, com.google.firebase.firestore.QuerySnapshot?> { it }
             .onStart { emit(null) }
-            .catch { emit(null) }
+            .retryForever { emit(null) }
         val vestsFlow = firestore.collection(FirebasePaths.VESTS).snapshots()
             .map<com.google.firebase.firestore.QuerySnapshot, com.google.firebase.firestore.QuerySnapshot?> { it }
             .onStart { emit(null) }
-            .catch { emit(null) }
+            .retryForever { emit(null) }
 
         return combine(
             workersFlow,

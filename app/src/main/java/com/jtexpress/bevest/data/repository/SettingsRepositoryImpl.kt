@@ -2,14 +2,15 @@ package com.jtexpress.bevest.data.repository
 
 import com.google.firebase.firestore.FirebaseFirestore
 import com.jtexpress.bevest.data.firebase.FirebasePaths
+import com.jtexpress.bevest.data.firebase.retryForever
 import com.jtexpress.bevest.data.firebase.snapshots
 import com.jtexpress.bevest.data.firebase.toAppError
 import com.jtexpress.bevest.domain.repository.SettingsRepository
+import com.jtexpress.bevest.domain.safety.EngineMode
 import com.jtexpress.bevest.domain.safety.AgeVitalThreshold
 import com.jtexpress.bevest.domain.safety.ThresholdConfig
 import com.jtexpress.bevest.utils.Outcome
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import javax.inject.Inject
@@ -66,11 +67,12 @@ class SettingsRepositoryImpl @Inject constructor(
                     inactivitySeconds = snap.get("inactivitySeconds").asInt(d.inactivitySeconds),
                     offlineTimeoutSeconds = snap.get("offlineTimeoutSeconds").asInt(d.offlineTimeoutSeconds),
                     responseTimeoutSeconds = snap.get("responseTimeoutSeconds").asInt(d.responseTimeoutSeconds),
+                    unansweredTimeoutSeconds = snap.get("unansweredTimeoutSeconds").asInt(d.unansweredTimeoutSeconds),
                     lowBatteryPercent = snap.get("lowBatteryPercent").asInt(d.lowBatteryPercent),
                     ageBrackets = parsedBrackets,
                 )
             }
-            .catch { emit(ThresholdConfig.DEFAULT) }
+            .retryForever { emit(ThresholdConfig.DEFAULT) }
 
     override suspend fun updateThresholds(config: ThresholdConfig): Outcome<Unit> = try {
         settings.document(FirebasePaths.THRESHOLDS_DOC).set(
@@ -81,6 +83,7 @@ class SettingsRepositoryImpl @Inject constructor(
                 "temperatureDanger" to config.temperatureDanger,
                 "inactivitySeconds" to config.inactivitySeconds,
                 "offlineTimeoutSeconds" to config.offlineTimeoutSeconds,
+                "unansweredTimeoutSeconds" to config.unansweredTimeoutSeconds,
                 "responseTimeoutSeconds" to config.responseTimeoutSeconds,
                 "lowBatteryPercent" to config.lowBatteryPercent,
                 "ageBrackets" to config.ageBrackets.map { b ->
@@ -102,11 +105,16 @@ class SettingsRepositoryImpl @Inject constructor(
         Outcome.Failure(e.toAppError())
     }
 
+    override fun observeEngineMode(): Flow<EngineMode> =
+        settings.document(FirebasePaths.ENGINE_DOC).snapshots()
+            .map { EngineMode.fromRaw(it.getString("mode")) }
+            .retryForever()
+
     override fun observeMaintenanceMode(): Flow<Boolean> =
         settings.document(FirebasePaths.SYSTEM_DOC)
             .snapshots()
             .map { it.getBoolean("maintenanceMode") ?: false }
-            .catch { emit(false) }
+            .retryForever { emit(false) }
 
     override suspend fun setMaintenanceMode(enabled: Boolean): Outcome<Unit> = try {
         settings.document(FirebasePaths.SYSTEM_DOC)

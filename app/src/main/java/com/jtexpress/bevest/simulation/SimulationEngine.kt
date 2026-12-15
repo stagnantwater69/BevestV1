@@ -12,6 +12,7 @@ import com.jtexpress.bevest.domain.model.SensorReading
 import com.jtexpress.bevest.domain.repository.AuthRepository
 import com.jtexpress.bevest.domain.repository.MonitoringRepository
 import com.jtexpress.bevest.domain.repository.WorkerRepository
+import com.jtexpress.bevest.utils.AppError
 import com.jtexpress.bevest.utils.Outcome
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -98,7 +99,9 @@ class SimulationEngine @Inject constructor(
     private val authRepository: AuthRepository,
 ) {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // Main thread only: the maps below are also touched from ViewModels (acknowledge,
+    // resolve), and they are plain collections.
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var loop: Job? = null
 
     /** Mutable per-worker sim data, keyed by workerId. Projected into [state]. */
@@ -145,6 +148,20 @@ class SimulationEngine @Inject constructor(
         // Disabled: simulations have been permanently disabled
         stop()
     }
+
+    /**
+     * Signing out: stop streaming and clear this run's readings while the account can
+     * still write them, then forget everything bound to it.
+     */
+    suspend fun shutdown() {
+        val streamed = loop != null
+        loop?.cancel(); loop = null
+        if (streamed) sim.keys.toList().forEach { monitoring.clearReading(it) }
+        sim.clear(); elapsedTicks.clear(); openAlertIds.clear(); incidentRaised.clear(); acknowledged.clear()
+        boundKey = null; boundContractorId = null; boundSiteId = null
+        _state.value = SimulationState()
+    }
+
     fun stop() {
         loop?.cancel(); loop = null
         _state.update { it.copy(streaming = false) }

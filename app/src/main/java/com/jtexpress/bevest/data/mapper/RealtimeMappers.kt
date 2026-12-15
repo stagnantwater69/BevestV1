@@ -72,6 +72,7 @@ fun DataSnapshot.toSensorReading(workerId: String): SensorReading? {
         wifiRssi = int("wifiRssi") ?: int("rssi"),
         safetyResponse = response,
         timestamp = effectiveTimestamp,
+        simulated = bool("simulated"),
     )
 }
 
@@ -83,5 +84,6 @@ fun DataSnapshot.toThresholdConfig(): ThresholdConfig {
         warningDurationSeconds = int("warningDurationSeconds") ?: d.warningDurationSeconds,
         responseTimeoutSeconds = int("responseTimeoutSeconds") ?: d.responseTimeoutSeconds,
         offlineTimeoutSeconds = int("offlineTimeoutSeconds") ?: d.offlineTimeoutSeconds,
+        unansweredTimeoutSeconds = int("unansweredTimeoutSeconds") ?: d.unansweredTimeoutSeconds,
     )
 }

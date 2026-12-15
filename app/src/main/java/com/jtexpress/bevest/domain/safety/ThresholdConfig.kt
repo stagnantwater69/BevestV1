@@ -24,6 +24,8 @@ data class ThresholdConfig(
     val warningDurationSeconds: Int = 30,
     val inactivitySeconds: Int = 180,
     val offlineTimeoutSeconds: Int = 60,
+    /** How long a fall or emergency may go without any officer responding before it's flagged. */
+    val unansweredTimeoutSeconds: Int = 60,
     val responseTimeoutSeconds: Int = 60,
     val lowBatteryPercent: Int = 20,
     val ageBrackets: List<AgeVitalThreshold> = DEFAULT_AGE_BRACKETS,
