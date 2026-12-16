@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
@@ -73,12 +74,20 @@ class WorkerDetailViewModel @Inject constructor(
     private val heartRateHistory = MutableStateFlow<List<Int>>(emptyList())
     private var lastSampleAt = 0L
 
+    private data class MetaSnapshot(
+        val message: String?,
+        val hrHistory: List<Int>,
+        val countdown: Int?,
+        val now: Long,
+    )
+
     private val metaFlow = combine(
         actionMessage,
         heartRateHistory,
         safetyCountdownSec,
-    ) { msg, hrHistory, countdown ->
-        Triple(msg, hrHistory, countdown)
+        clock.ticker(),
+    ) { msg, hrHistory, countdown, now ->
+        MetaSnapshot(msg, hrHistory, countdown, now)
     }
 
     private fun scheduleAckReset() {
@@ -102,7 +111,7 @@ class WorkerDetailViewModel @Inject constructor(
                         // One sample per vest reading: the node also changes when an
                         // officer sets safetyResponse, which is not a new heartbeat.
                         val hr = reading?.heartRate
-                        if (hr != null && reading.timestamp != lastSampleAt) {
+                        if (hr != null && hr > 0 && reading.timestamp != lastSampleAt) {
                             lastSampleAt = reading.timestamp
                             heartRateHistory.update { (it + hr).takeLast(HISTORY_SIZE) }
                         }
@@ -122,9 +131,9 @@ class WorkerDetailViewModel @Inject constructor(
                     alertRepository.observeActiveAlerts(workerOutcome.data.siteId),
                     monitoringRepository.observeVitalLogs(workerId),
                     metaFlow,
-                ) { reading, thresholds, alertsOutcome, vitalLogs, (message, history, countdown) ->
+                ) { reading, thresholds, alertsOutcome, vitalLogs, meta ->
                     val engine = SafetyStatusEngine(thresholds)
-                    val now = clock.now()
+                    val now = meta.now
                     val worker = workerOutcome.data
                     val age = worker.effectiveAge
                     WorkerDetailState(
@@ -142,10 +151,10 @@ class WorkerDetailViewModel @Inject constructor(
                         tempStatus = engine.evaluateTemperature(reading?.temperature, age),
                         ageBracket = thresholds.forAge(age),
                         stale = engine.isStale(reading, now),
-                        actionMessage = message,
-                        heartRateHistory = history,
+                        actionMessage = meta.message,
+                        heartRateHistory = meta.hrHistory,
                         vitalLogs = vitalLogs,
-                        safetyCountdownSec = countdown,
+                        safetyCountdownSec = meta.countdown,
                     )
                 }
             }
@@ -181,6 +190,15 @@ class WorkerDetailViewModel @Inject constructor(
     }
 
     fun clearMessage() { actionMessage.value = null }
+
+    fun deleteWorker(onDeleted: () -> Unit) {
+        viewModelScope.launch {
+            when (val r = workerRepository.deleteWorker(workerId)) {
+                is Outcome.Success -> onDeleted()
+                is Outcome.Failure -> actionMessage.value = r.error.message
+            }
+        }
+    }
 
     private companion object {
         const val HISTORY_SIZE = 40

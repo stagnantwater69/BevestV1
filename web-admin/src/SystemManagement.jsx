@@ -6,11 +6,14 @@ import {
   FiClock, FiTag, FiMinimize2
 } from 'react-icons/fi';
 import { 
-  collection, doc, getDocs, updateDoc, onSnapshot 
+  collection, doc, getDoc, getDocs, updateDoc, deleteDoc, query, where, onSnapshot 
 } from 'firebase/firestore';
-import { db } from './firebase';
+import { ref, remove } from 'firebase/database';
+import { db, rtdb } from './firebase';
 import QRCode from 'qrcode';
 import { logActivity } from './activityLogger';
+import ConfirmModal from './ConfirmModal';
+import { useRtdbVestPresence } from './rtdbVestStatus';
 
 const getWifiSignalInfo = (rssi, isOnline) => {
   if (!isOnline || rssi == null || rssi === 0) {
@@ -32,6 +35,7 @@ const SystemManagement = ({ user }) => {
   const [vests, setVests] = useState([]);
   const [workersMap, setWorkersMap] = useState({});
   const [loading, setLoading] = useState(true);
+  const { enrichVestWithRtdb } = useRtdbVestPresence();
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [currentPage, setCurrentPage] = useState(1);
@@ -40,6 +44,7 @@ const SystemManagement = ({ user }) => {
   // Modals state
   const [showQrViewerModal, setShowQrViewerModal] = useState(null); // vest object
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState('');
+  const [confirmDialog, setConfirmDialog] = useState(null);
 
   // Current admin display info
   const currentAdminName = user?.profile?.firstName 
@@ -70,6 +75,7 @@ const SystemManagement = ({ user }) => {
     const q = collection(db, 'vests');
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const vestList = [];
+      const currentAdminOrgId = user?.profile?.organizationId || null;
       const currentAdminComp = (user?.companyId || user?.profile?.company || user?.profile?.companyName || '').trim().toLowerCase();
 
       snapshot.forEach((docSnap) => {
@@ -78,8 +84,10 @@ const SystemManagement = ({ user }) => {
         // Only vests that have been paired/scanned and added to the company directory are shown.
         if (!data.inCompanyDirectory) return;
 
-        // RULE 2: If the current admin belongs to a specific company, scope to this company
-        if (currentAdminComp && data.companyId) {
+        // RULE 2: Organization isolation — scope to the current admin's organization
+        if (currentAdminOrgId) {
+          if (data.organizationId !== currentAdminOrgId) return;
+        } else if (currentAdminComp && data.companyId) {
           if (data.companyId.trim().toLowerCase() !== currentAdminComp) return;
         }
 
@@ -120,65 +128,137 @@ const SystemManagement = ({ user }) => {
   }, [showQrViewerModal]);
 
   // Force Unassign Vest from Worker (Admin Override)
-  const handleUnassignVest = async (vest) => {
+  const handleUnassignVest = (vest) => {
     if (!vest.assignedWorkerId) return;
-    const confirm = window.confirm(`Are you sure you want to unassign Vest ${vest.id} from Worker ${vest.assignedWorkerId}?`);
-    if (!confirm) return;
+    setConfirmDialog({
+      title: 'Unassign Vest?',
+      message: `Are you sure you want to unassign Vest ${vest.id} from Worker ${vest.assignedWorkerId}?`,
+      confirmLabel: 'Unassign Vest',
+      variant: 'danger',
+      onConfirm: async () => {
+        setConfirmDialog(null);
+        try {
+          await updateDoc(doc(db, 'vests', vest.id), {
+            assignedWorkerId: null,
+            status: 'AVAILABLE',
+            openAssignmentId: null
+          });
 
-    try {
-      await updateDoc(doc(db, 'vests', vest.id), {
-        assignedWorkerId: null,
-        status: 'AVAILABLE',
-        openAssignmentId: null
-      });
-
-      // Clear assignedVestId on worker
-      if (vest.assignedWorkerId) {
-        await updateDoc(doc(db, 'workers', vest.assignedWorkerId), {
-          assignedVestId: null
-        });
-      }
-      logActivity(`Unassigned vest: ${vest.id}`, currentAdminEmail);
-      alert(`Vest ${vest.id} is now Unassigned and Available for SSO pairing.`);
-    } catch (err) {
-      console.error('Error unassigning vest:', err);
-      alert('Could not unassign vest: ' + err.message);
-    }
+          if (vest.assignedWorkerId) {
+            await updateDoc(doc(db, 'workers', vest.assignedWorkerId), {
+              assignedVestId: null
+            });
+          }
+          logActivity(`Unassigned vest: ${vest.id}`, currentAdminEmail);
+          setConfirmDialog({
+            title: 'Vest Unassigned',
+            message: `Vest ${vest.id} is now Unassigned and Available for SSO pairing.`,
+            variant: 'success',
+            noticeOnly: true,
+          });
+        } catch (err) {
+          console.error('Error unassigning vest:', err);
+          setConfirmDialog({
+            title: 'Error',
+            message: 'Could not unassign vest: ' + err.message,
+            variant: 'danger',
+            noticeOnly: true,
+          });
+        }
+      },
+    });
   };
 
-  // Remove Vest from Company Directory (safely detaches without destroying the hardware record)
-  const handleDeleteVest = async (vest) => {
-    const confirm = window.confirm(`Remove Vest ${vest.id} from your company directory?\n\nThe vest will be detached from your company and returned to unassigned inventory. It can be re-paired anytime.`);
-    if (!confirm) return;
+  // Permanently delete Vest and remove all remnants from Firestore and Realtime Database
+  const handleDeleteVest = (vest) => {
+    const vestId = vest.id || vest.vestId;
+    if (!vestId) return;
+    setConfirmDialog({
+      title: `Delete Vest ${vestId}?`,
+      message: `Permanently delete Vest ${vestId} and remove all of its remnants from Firestore and Realtime Database?\n\nThis will unassign any worker, delete its assignment history, remove live telemetry, and delete the vest record.`,
+      confirmLabel: 'Delete Vest',
+      variant: 'danger',
+      onConfirm: async () => {
+        setConfirmDialog(null);
+        try {
+          const workerIds = new Set();
+          if (vest.assignedWorkerId) workerIds.add(vest.assignedWorkerId);
 
-    try {
-      await updateDoc(doc(db, 'vests', vest.id), {
-        inCompanyDirectory: false,
-        companyId: null,
-        siteId: null,
-        addedByAdminId: null,
-        addedByAdminEmail: null,
-        addedByAdminName: null,
-        addedBySsoUid: null,
-        status: 'AVAILABLE',
-        assignedWorkerId: null,
-        removedFromDirectoryAt: new Date()
-      });
-      if (vest.assignedWorkerId) {
-        await updateDoc(doc(db, 'workers', vest.assignedWorkerId), {
-          assignedVestId: null
-        });
-      }
-      logActivity(`Removed vest: ${vest.id} from directory`, currentAdminEmail);
-      alert(`Vest ${vest.id} has been removed from your company directory.`);
-    } catch (err) {
-      console.error('Error removing vest:', err);
-      alert('Could not remove vest: ' + err.message);
-    }
+          try {
+            const wSnap = await getDocs(query(collection(db, 'workers'), where('assignedVestId', '==', vestId)));
+            wSnap.docs.forEach(w => workerIds.add(w.id));
+          } catch (_) {}
+
+          try {
+            const asgSnap = await getDocs(query(collection(db, 'vestAssignments'), where('vestId', '==', vestId)));
+            asgSnap.docs.forEach(a => {
+              const wId = a.data()?.workerId;
+              if (wId) workerIds.add(wId);
+            });
+            await Promise.all(asgSnap.docs.map(a => deleteDoc(a.ref)));
+          } catch (_) {}
+
+          for (const wId of workerIds) {
+            try {
+              const wDoc = await getDoc(doc(db, 'workers', wId));
+              if (wDoc.exists() && (!wDoc.data()?.assignedVestId || wDoc.data().assignedVestId === vestId)) {
+                await updateDoc(wDoc.ref, { assignedVestId: null });
+              }
+            } catch (_) {}
+            try { await remove(ref(rtdb, `workerToVest/${wId}`)); } catch (_) {}
+            try { await remove(ref(rtdb, `liveReadings/${wId}`)); } catch (_) {}
+          }
+
+          try {
+            await remove(ref(rtdb, `vestsLive/${vestId}`));
+            await remove(ref(rtdb, `liveReadingsByVest/${vestId}`));
+            await remove(ref(rtdb, `vestToWorker/${vestId}`));
+            const cleanMac = (vest.cleanMac || vest.macAddress || '').toUpperCase().replace(/[^A-F0-9]/g, '');
+            if (cleanMac.length === 12) {
+              const macVariants = new Set([cleanMac]);
+              const prefix = cleanMac.substring(0, 10);
+              const lastByte = parseInt(cleanMac.substring(10, 12), 16);
+              if (!isNaN(lastByte)) {
+                for (const delta of [-2, -1, 1, 2]) {
+                  const v = (lastByte + delta) & 0xff;
+                  macVariants.add(prefix + v.toString(16).toUpperCase().padStart(2, '0'));
+                }
+              }
+              for (const m of macVariants) {
+                try { await remove(ref(rtdb, `macToVest/${m}`)); } catch (_) {}
+                try { await remove(ref(rtdb, `vestsLiveByMac/${m}`)); } catch (_) {}
+                try { await remove(ref(rtdb, `liveReadingsByMac/${m}`)); } catch (_) {}
+              }
+            }
+          } catch (_) {}
+
+          await deleteDoc(doc(db, 'vests', vestId));
+
+          logActivity(`Permanently deleted vest: ${vestId} and removed all remnants`, currentAdminEmail);
+          setConfirmDialog({
+            title: 'Vest Deleted',
+            message: `Vest ${vestId} and all of its database remnants have been permanently deleted.`,
+            variant: 'success',
+            noticeOnly: true,
+          });
+        } catch (err) {
+          console.error('Error deleting vest:', err);
+          setConfirmDialog({
+            title: 'Delete Failed',
+            message: 'Could not delete vest: ' + err.message,
+            variant: 'danger',
+            noticeOnly: true,
+          });
+        }
+      },
+    });
   };
+
+  // Enrich Firestore vest directory with live Realtime Database presence (online, RSSI, battery, lastSeen)
+  const liveVests = vests.map(enrichVestWithRtdb);
 
   // Filtered vests
-  const filteredVests = vests.filter(vest => {
+  const filteredVests = liveVests.filter(vest => {
     const vId = (vest.id || vest.vestId || '').toLowerCase();
     const worker = vest.assignedWorkerId ? workersMap[vest.assignedWorkerId] : null;
     const workerName = worker ? `${worker.firstName || ''} ${worker.lastName || ''}`.toLowerCase() : '';
@@ -190,8 +270,8 @@ const SystemManagement = ({ user }) => {
 
     const matchesStatus = statusFilter === 'ALL' ? true : 
                           statusFilter === 'ASSIGNED' ? Boolean(vest.assignedWorkerId) :
-                          statusFilter === 'AVAILABLE' ? (!vest.assignedWorkerId && vest.status !== 'OFFLINE') :
-                          statusFilter === 'OFFLINE' ? (vest.status === 'OFFLINE' || vest.online === false) : true;
+                          statusFilter === 'AVAILABLE' ? (!vest.assignedWorkerId && vest.online === true) :
+                          statusFilter === 'OFFLINE' ? (vest.online !== true) : true;
 
     return matchesSearch && matchesStatus;
   });
@@ -199,11 +279,11 @@ const SystemManagement = ({ user }) => {
   const totalPages = Math.ceil(filteredVests.length / itemsPerPage) || 1;
   const paginatedVests = filteredVests.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
 
-  // Stats calculation
-  const totalVestsCount = vests.length;
-  const assignedVestsCount = vests.filter(v => v.assignedWorkerId).length;
-  const availableVestsCount = vests.filter(v => !v.assignedWorkerId && v.status !== 'OFFLINE').length;
-  const offlineVestsCount = vests.filter(v => v.status === 'OFFLINE' || v.online === false).length;
+  // Stats calculation (driven by Realtime Database online status)
+  const totalVestsCount = liveVests.length;
+  const assignedVestsCount = liveVests.filter(v => v.assignedWorkerId).length;
+  const availableVestsCount = liveVests.filter(v => !v.assignedWorkerId && v.online === true).length;
+  const offlineVestsCount = liveVests.filter(v => v.online !== true).length;
 
   return (
     <div className="dashboard-content system-mgmt-container">
@@ -331,9 +411,7 @@ const SystemManagement = ({ user }) => {
                 paginatedVests.map((vest) => {
                   const worker = vest.assignedWorkerId ? workersMap[vest.assignedWorkerId] : null;
                   const isAssigned = Boolean(vest.assignedWorkerId);
-                  const lastSeenMs = vest.lastSeen?.toDate ? vest.lastSeen.toDate().getTime() : (typeof vest.lastSeen === 'number' ? vest.lastSeen : 0);
-                  const isRecent = lastSeenMs > 0 && (Date.now() - lastSeenMs < 45000);
-                  const isOnline = (vest.online === true || vest.online === 'true') && (lastSeenMs === 0 || isRecent);
+                  const isOnline = vest.online === true;
 
                   return (
                     <tr key={vest.id}>
@@ -385,7 +463,6 @@ const SystemManagement = ({ user }) => {
                                 Battery: {vest.battery != null ? `${vest.battery}%` : '100%'}
                               </span>
                               {(() => {
-                                const isOnline = vest.online === true || vest.status === 'AVAILABLE' || vest.status === 'ACTIVE';
                                 const wifi = getWifiSignalInfo(vest.wifiRssi ?? vest.rssi, isOnline);
                                 return (
                                   <span
@@ -412,14 +489,14 @@ const SystemManagement = ({ user }) => {
                         </div>
                       </td>
 
-                      {/* HARDWARE STATUS */}
+                      {/* HARDWARE STATUS (Live from Realtime Database) */}
                       <td>
                         {isAssigned ? (
-                          <span className="sub-status-pill" style={{ backgroundColor: '#dbeafe', color: '#1e40af' }}>
-                            <span className="sub-status-dot" style={{ backgroundColor: '#2563eb' }}></span>
-                            Assigned
+                          <span className="sub-status-pill" style={{ backgroundColor: isOnline ? '#dbeafe' : '#f1f5f9', color: isOnline ? '#1e40af' : '#475569' }}>
+                            <span className="sub-status-dot" style={{ backgroundColor: isOnline ? '#2563eb' : '#94a3b8' }}></span>
+                            {isOnline ? 'Assigned · Online' : 'Assigned · Offline'}
                           </span>
-                        ) : vest.status === 'OFFLINE' ? (
+                        ) : !isOnline ? (
                           <span className="sub-status-pill" style={{ backgroundColor: '#f1f5f9', color: '#475569' }}>
                             <span className="sub-status-dot" style={{ backgroundColor: '#94a3b8' }}></span>
                             Offline
@@ -427,7 +504,7 @@ const SystemManagement = ({ user }) => {
                         ) : (
                           <span className="sub-status-pill active">
                             <span className="sub-status-dot"></span>
-                            Available
+                            Available · Online
                           </span>
                         )}
                       </td>
@@ -636,6 +713,17 @@ const SystemManagement = ({ user }) => {
           </div>
         </div>
       )}
+
+      <ConfirmModal
+        open={Boolean(confirmDialog)}
+        title={confirmDialog?.title}
+        message={confirmDialog?.message}
+        confirmLabel={confirmDialog?.confirmLabel}
+        variant={confirmDialog?.variant}
+        noticeOnly={confirmDialog?.noticeOnly}
+        onConfirm={confirmDialog?.onConfirm}
+        onCancel={() => setConfirmDialog(null)}
+      />
     </div>
   );
 };

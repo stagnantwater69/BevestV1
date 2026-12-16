@@ -45,7 +45,7 @@ class LoginViewModelTest {
         vm.submit()
 
         val state = vm.state.value
-        assertEquals("Enter a valid email address", state.emailError)
+        assertEquals("Invalid email address", state.emailError)
         assertEquals("Password must be at least 6 characters", state.passwordError)
         assertFalse(state.submitting)
         io.mockk.coVerify(exactly = 0) { authRepository.signIn(any(), any()) }

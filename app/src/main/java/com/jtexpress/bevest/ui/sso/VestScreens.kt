@@ -46,10 +46,13 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.jtexpress.bevest.data.ble.BleConnectionState
 import com.jtexpress.bevest.data.ble.DiscoveredBleVest
+import com.jtexpress.bevest.data.wifi.NearbyWifiNetwork
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -145,13 +148,15 @@ fun VestListScreen(
     BevestScaffold(
         title = "Vests",
         floatingActionButton = {
-            // Extended rather than a bare icon: "pair a vest" is not a universally
-            // understood glyph, and this is the screen's primary action.
-            ExtendedFloatingActionButton(
-                onClick = onPairVest,
-                icon = { Icon(BevestIcons.Add, contentDescription = null) },
-                text = { Text("Add Vest") },
-            )
+            if (!state.loading && state.error == null && state.all.isNotEmpty()) {
+                // Extended rather than a bare icon: "pair a vest" is not a universally
+                // understood glyph, and this is the screen's primary action.
+                ExtendedFloatingActionButton(
+                    onClick = onPairVest,
+                    icon = { Icon(BevestIcons.Add, contentDescription = null) },
+                    text = { Text("Add Vest") },
+                )
+            }
         },
     ) { padding ->
         when {
@@ -350,9 +355,11 @@ fun VestDetailScreen(
         }
     }
     val state = viewModel.state.collectAsStateWithLifecycle().value
+    val reassignedNotice = viewModel.reassignedNotice.collectAsStateWithLifecycle().value
     val palette = LocalStatusPalette.current
     var confirmUnassign by remember { mutableStateOf(false) }
     var showAssignWorkerDialog by remember { mutableStateOf(false) }
+    var pendingTransferWorker by remember { mutableStateOf<Worker?>(null) }
     var showChangeWifiDialog by remember { mutableStateOf(false) }
 
     DisposableEffect(Unit) {
@@ -608,15 +615,71 @@ fun VestDetailScreen(
     }
 
     if (showAssignWorkerDialog && state.vest != null) {
+        val currentVest = state.vest
         AssignWorkerToVestDialog(
-            vest = state.vest,
+            vest = currentVest,
             workers = state.activeWorkers,
+            assignments = state.assignments,
             assigning = state.assigningWorker,
             onSelectWorker = { selectedWorkerId ->
                 showAssignWorkerDialog = false
-                viewModel.assignToWorker(selectedWorkerId, actorId)
+                val targetWorker = state.activeWorkers.firstOrNull { it.workerId == selectedWorkerId }
+                val isVestAlreadyAssigned = !currentVest.assignedWorkerId.isNullOrBlank()
+                val targetHasAnotherVest = !targetWorker?.assignedVestId.isNullOrBlank() &&
+                    targetWorker?.assignedVestId != currentVest.vestId
+                if (targetWorker != null && (isVestAlreadyAssigned || targetHasAnotherVest)) {
+                    pendingTransferWorker = targetWorker
+                } else {
+                    viewModel.assignToWorker(selectedWorkerId, actorId)
+                }
             },
             onDismiss = { showAssignWorkerDialog = false },
+        )
+    }
+
+    val transferTarget = pendingTransferWorker
+    if (transferTarget != null && state.vest != null) {
+        val currentVest = state.vest
+        val targetName = transferTarget.fullName.ifBlank { transferTarget.workerId }
+        val currentWearerName = currentVest.assignedWorkerId
+            ?.takeIf { it.isNotBlank() }
+            ?.let { state.workerNameById[it] ?: it }
+        val transferMessage = buildString {
+            if (currentWearerName != null) {
+                append("Do you want to transfer Vest ${currentVest.vestId} from $currentWearerName to $targetName?")
+            } else {
+                append("Do you want to transfer Vest ${currentVest.vestId} to $targetName?")
+            }
+            if (!transferTarget.assignedVestId.isNullOrBlank() && transferTarget.assignedVestId != currentVest.vestId) {
+                append("\n\nNote: $targetName's current vest (${transferTarget.assignedVestId}) will be unassigned.")
+            }
+        }
+        ConfirmationDialog(
+            title = "Transfer Vest",
+            message = transferMessage,
+            confirmLabel = "Transfer",
+            onConfirm = {
+                pendingTransferWorker = null
+                viewModel.assignToWorker(transferTarget.workerId, actorId)
+            },
+            onDismiss = { pendingTransferWorker = null },
+        )
+    }
+
+    reassignedNotice?.let { notice ->
+        AlertDialog(
+            onDismissRequest = viewModel::dismissReassignedNotice,
+            title = { Text("Vest Reassigned") },
+            text = {
+                Text(
+                    "Vest ${notice.vestId} has been reassigned. Please make sure to transfer the vest to ${notice.workerName}.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = viewModel::dismissReassignedNotice) {
+                    Text("OK")
+                }
+            },
         )
     }
 
@@ -626,6 +689,7 @@ fun VestDetailScreen(
             wifiUi = state.wifiUi,
             onSsidChange = viewModel::onWifiSsidInput,
             onPassChange = viewModel::onWifiPassInput,
+            onScanNearbyWifi = viewModel::scanNearbyWifi,
             onTriggerRemoteBleAndScan = viewModel::triggerRemoteBleModeAndScan,
             onStartBleScan = viewModel::startBleScan,
             onConnectBle = viewModel::connectBleVest,
@@ -642,6 +706,7 @@ fun VestDetailScreen(
 private fun AssignWorkerToVestDialog(
     vest: Vest,
     workers: List<Worker>,
+    assignments: List<com.jtexpress.bevest.domain.model.VestAssignment>,
     assigning: Boolean,
     onSelectWorker: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -649,11 +714,27 @@ private fun AssignWorkerToVestDialog(
     val palette = LocalStatusPalette.current
     var searchQuery by remember { mutableStateOf("") }
 
-    val candidateWorkers = remember(workers, vest.assignedWorkerId, searchQuery) {
+    val candidateWorkers = remember(workers, assignments, vest.assignedWorkerId, vest.vestId, searchQuery) {
         val q = searchQuery.trim().lowercase()
+        val assignedId = vest.assignedWorkerId?.trim().orEmpty()
+        val vestIdClean = vest.vestId.trim()
+        val openAssignedIds = assignments
+            .filter { it.unassignedAt == null && it.workerId.isNotBlank() }
+            .map { it.workerId.trim().lowercase() }
+            .toSet()
+
         workers.filter { w ->
-            w.workerId != vest.assignedWorkerId &&
-                (q.isBlank() || w.fullName.lowercase().contains(q) || w.workerId.lowercase().contains(q))
+            val wId = w.workerId.trim()
+            val isCurrentAssignedById = assignedId.isNotBlank() && wId.equals(assignedId, ignoreCase = true)
+            val isCurrentAssignedByName = assignedId.isNotBlank() && w.fullName.trim().equals(assignedId, ignoreCase = true)
+            val isCurrentAssignedByVestLink = !w.assignedVestId.isNullOrBlank() &&
+                w.assignedVestId.trim().equals(vestIdClean, ignoreCase = true)
+            val isCurrentAssignedByHistory = wId.lowercase() in openAssignedIds
+            !isCurrentAssignedById &&
+                !isCurrentAssignedByName &&
+                !isCurrentAssignedByVestLink &&
+                !isCurrentAssignedByHistory &&
+                (q.isBlank() || w.fullName.lowercase().contains(q) || wId.lowercase().contains(q))
         }
     }
 
@@ -677,31 +758,24 @@ private fun AssignWorkerToVestDialog(
                     .padding(Spacing.lg),
                 verticalArrangement = Arrangement.spacedBy(Spacing.md),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Icon(
-                        BevestIcons.Workers,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
+                    Text(
+                        text = if (vest.assignedWorkerId.isNullOrBlank()) {
+                            "Assign ${vest.vestId} to Worker"
+                        } else {
+                            "Reassign ${vest.vestId} to Another Worker"
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
                     )
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = if (vest.assignedWorkerId.isNullOrBlank()) {
-                                "Assign ${vest.vestId} to Worker"
-                            } else {
-                                "Reassign ${vest.vestId} to Another Worker"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = "Select an active worker to wear and be monitored by this vest",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    Text(
+                        text = "Select an active worker to wear and be monitored by this vest",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
 
                 FormField(
@@ -813,11 +887,151 @@ private fun AssignWorkerToVestDialog(
 }
 
 @Composable
+private fun NearbyWifiPickerSection(
+    selectedSsid: String,
+    networks: List<NearbyWifiNetwork>,
+    scanning: Boolean,
+    statusMessage: String?,
+    onRefresh: () -> Unit,
+    onSelectSsid: (String) -> Unit,
+) {
+    val palette = LocalStatusPalette.current
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(Spacing.xs),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Nearby Wi-Fi Networks",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            TextButton(
+                onClick = onRefresh,
+                enabled = !scanning,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+            ) {
+                Icon(
+                    imageVector = BevestIcons.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.size(4.dp))
+                Text(
+                    text = if (scanning) "Scanning…" else "Scan Wi-Fi",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+            }
+        }
+
+        if (networks.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 180.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                networks.forEach { net ->
+                    val isSelected = selectedSsid.trim().equals(net.ssid, ignoreCase = false)
+                    val borderColor = when {
+                        isSelected -> MaterialTheme.colorScheme.primary
+                        net.is24Ghz -> MaterialTheme.colorScheme.outlineVariant
+                        else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                    }
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(BevestShapes.inner)
+                            .clickable(enabled = net.is24Ghz) { onSelectSsid(net.ssid) },
+                        shape = BevestShapes.inner,
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.08f)
+                        } else {
+                            MaterialTheme.colorScheme.surface
+                        },
+                        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, borderColor),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = Spacing.md, vertical = Spacing.sm),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Wifi,
+                                contentDescription = null,
+                                tint = when {
+                                    isSelected -> MaterialTheme.colorScheme.primary
+                                    net.is24Ghz -> palette.normal
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                },
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = net.ssid,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (net.is24Ghz) {
+                                        MaterialTheme.colorScheme.onSurface
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = if (net.is24Ghz) {
+                                        "2.4 GHz · ${net.rssi} dBm"
+                                    } else {
+                                        "5 GHz only (ESP32 requires 2.4 GHz)"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (net.is24Ghz) {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    } else {
+                                        palette.warning
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Outlined.CheckCircle,
+                                    contentDescription = "Selected",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (!statusMessage.isNullOrBlank()) {
+            Text(
+                text = statusMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@Composable
 private fun ChangeVestWifiDialog(
     vest: Vest,
     wifiUi: com.jtexpress.bevest.ui.vest.WifiReprovisionUiState,
     onSsidChange: (String) -> Unit,
     onPassChange: (String) -> Unit,
+    onScanNearbyWifi: () -> Unit,
     onTriggerRemoteBleAndScan: () -> Unit,
     onStartBleScan: () -> Unit,
     onConnectBle: (DiscoveredBleVest) -> Unit,
@@ -839,9 +1053,20 @@ private fun ChangeVestWifiDialog(
             arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
         }
     }
+    var pendingPermissionAction by remember { mutableStateOf("BLE_SCAN") }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { onStartBleScan() }
+    ) {
+        when (pendingPermissionAction) {
+            "REMOTE_BLE" -> onTriggerRemoteBleAndScan()
+            "WIFI_SCAN" -> onScanNearbyWifi()
+            else -> onStartBleScan()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        onScanNearbyWifi()
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -892,12 +1117,24 @@ private fun ChangeVestWifiDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
+                NearbyWifiPickerSection(
+                    selectedSsid = wifiUi.ssid,
+                    networks = wifiUi.nearbyWifis,
+                    scanning = wifiUi.scanningWifi,
+                    statusMessage = wifiUi.wifiScanMsg,
+                    onRefresh = {
+                        pendingPermissionAction = "WIFI_SCAN"
+                        permissionLauncher.launch(permissionsToRequest)
+                    },
+                    onSelectSsid = { picked -> onSsidChange(picked) },
+                )
+
                 FormField(
                     label = "New Site Wi-Fi SSID (2.4 GHz)",
                     value = wifiUi.ssid,
                     onValueChange = onSsidChange,
                     error = wifiUi.ssidError,
-                    helper = "e.g. SiteB-Safety-WiFi",
+                    helper = "Select a nearby network above or type manually",
                     imeAction = ImeAction.Next,
                 )
 
@@ -924,8 +1161,8 @@ private fun ChangeVestWifiDialog(
                         SecondaryButton(
                             text = "Switch Online Vest to Bluetooth Mode",
                             onClick = {
+                                pendingPermissionAction = "REMOTE_BLE"
                                 permissionLauncher.launch(permissionsToRequest)
-                                onTriggerRemoteBleAndScan()
                             },
                             icon = Icons.Outlined.Bluetooth,
                             modifier = Modifier.fillMaxWidth(),
@@ -934,7 +1171,10 @@ private fun ChangeVestWifiDialog(
 
                     SecondaryButton(
                         text = if (wifiUi.scanningBle) "Scanning for Vest..." else "Scan Nearby Bluetooth Vests",
-                        onClick = { permissionLauncher.launch(permissionsToRequest) },
+                        onClick = {
+                            pendingPermissionAction = "BLE_SCAN"
+                            permissionLauncher.launch(permissionsToRequest)
+                        },
                         icon = Icons.Outlined.Bluetooth,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1585,6 +1825,10 @@ fun PairVestScreen(
                         val keyboard = LocalSoftwareKeyboardController.current
                         val focus = LocalFocusManager.current
 
+                        LaunchedEffect(Unit) {
+                            viewModel.scanNearbyWifi()
+                        }
+
                         state.successMessage?.let { SuccessNote(it) }
 
                         Text(
@@ -1593,12 +1837,21 @@ fun PairVestScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
 
+                        NearbyWifiPickerSection(
+                            selectedSsid = state.wifiSsid,
+                            networks = state.nearbyWifis,
+                            scanning = state.scanningWifi,
+                            statusMessage = state.wifiScanMsg,
+                            onRefresh = viewModel::scanNearbyWifi,
+                            onSelectSsid = viewModel::onWifiSsidInput,
+                        )
+
                         FormField(
                             value = state.wifiSsid,
                             onValueChange = viewModel::onWifiSsidInput,
                             label = "Site Wi-Fi Network Name (SSID)",
                             error = state.wifiSsidError,
-                            helper = "2.4 GHz network (e.g. Site-Office-WiFi)",
+                            helper = "Select a nearby 2.4 GHz network above or type manually",
                             keyboardType = KeyboardType.Text,
                             imeAction = ImeAction.Next,
                         )
@@ -1743,6 +1996,14 @@ fun PairVestScreen(
                             }
                         }
                         if (!state.testing) {
+                            var confirmFinishPairing by remember { mutableStateOf(false) }
+                            if (!state.checks.allPass) {
+                                Text(
+                                    "Some modules aren't reporting or have no signal yet (e.g., GPS indoors or HR sensor not worn). You can still confirm and finish pairing.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                             SecondaryButton(
                                 text = "Run the test again",
                                 onClick = viewModel::runConnectionTest,
@@ -1750,11 +2011,23 @@ fun PairVestScreen(
                             )
                             PrimaryButton(
                                 text = "Confirm & Finish Pairing",
-                                onClick = viewModel::confirmWorkerPairing,
-                                enabled = state.checks.allPass,
+                                onClick = { confirmFinishPairing = true },
+                                enabled = !state.submitting,
                                 loading = state.submitting,
                                 loadingText = "Saving…",
                             )
+                            if (confirmFinishPairing) {
+                                ConfirmationDialog(
+                                    title = "Confirm & Finish Pairing?",
+                                    message = "Assign smart vest ${state.identifiedVestId ?: ""} to worker ${state.selectedWorkerId ?: ""} and complete pairing?",
+                                    confirmLabel = "Confirm Pairing",
+                                    onConfirm = {
+                                        confirmFinishPairing = false
+                                        viewModel::confirmWorkerPairing.invoke()
+                                    },
+                                    onDismiss = { confirmFinishPairing = false },
+                                )
+                            }
                         }
                     }
 

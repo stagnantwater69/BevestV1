@@ -101,6 +101,13 @@ fun LiveMapScreen(
                             title = live.worker.fullName.ifBlank { live.worker.workerId },
                             snippet = buildString {
                                 append(live.status.label())
+                                when (live.reading.locationSource?.uppercase()) {
+                                    "WIFI" -> {
+                                        val acc = live.reading.locationAccuracyM?.toInt()
+                                        append(if (acc != null) " · Wi-Fi approx. (±${acc}m)" else " · Wi-Fi approx.")
+                                    }
+                                    "NETWORK" -> append(" · Network approx.")
+                                }
                                 if (live.stale) append(" · last known position")
                                 append(" · Tap again to open worker")
                             },

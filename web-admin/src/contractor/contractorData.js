@@ -7,18 +7,20 @@
  */
 import { useEffect, useMemo, useState } from 'react';
 import {
-  collection, query, where, orderBy, limit, onSnapshot, doc, updateDoc,
+  collection, query, where, orderBy, limit, onSnapshot, doc, getDocs, setDoc, updateDoc, deleteDoc,
 } from 'firebase/firestore';
-import { ref, onValue } from 'firebase/database';
+import { ref, onValue, remove } from 'firebase/database';
 import { db, rtdb } from '../firebase';
 import { formatPhoneWithCountryCode } from '../PhoneInput';
+import { formatProfileName } from '../validation';
+import { logActivity } from '../activityLogger';
 
 // ------------------------------------------------------------------ constants
 
 export const DEFAULT_THRESHOLDS = {
   heartRateHigh: 100,
   temperatureHigh: 38.0,
-  offlineTimeoutSeconds: 60,
+  offlineTimeoutSeconds: 12,
 };
 
 export const STATUS_COLOR = {
@@ -226,14 +228,20 @@ export const toAlertRecord = (snap) => {
 export const toUser = (snap) => {
   const d = snap.data();
   const firstName = d.firstName || '';
+  const middleName = d.middleName || '';
   const lastName = d.lastName || '';
+  const suffix = d.suffix || '';
   return {
     uid: snap.id,
     firstName,
+    middleName,
     lastName,
-    fullName: `${firstName} ${lastName}`.trim(),
+    suffix,
+    fullName: formatProfileName({ firstName, middleName, lastName, suffix }),
     email: d.email || '',
     phone: formatPhoneWithCountryCode(d.phone || ''),
+    role: d.role || '',
+    contractorId: d.contractorId || null,
     siteId: d.siteId || null,
     active: d.active !== false,
   };
@@ -255,6 +263,8 @@ const toReading = (val) => {
     fallDetected: val.fallDetected === true,
     latitude: hasValidGps ? rawLat : null,
     longitude: hasValidGps ? rawLng : null,
+    locationSource: hasValidGps && typeof val.locationSource === 'string' ? val.locationSource.toUpperCase() : null,
+    locationAccuracyM: hasValidGps ? num(val.locationAccuracyM) : null,
     gpsSats: num(val.gpsSats),
     battery: num(val.battery),
     safetyResponse: upper(val.safetyResponse, 'NONE'),
@@ -286,20 +296,23 @@ export function evaluateStatus(reading, t = DEFAULT_THRESHOLDS, now = Date.now()
 // ------------------------------------------------------------ monthly reports
 // Port of ReportRepositoryImpl.monthlyReports — newest month first.
 
-export function buildMonthlyReports(incidents, activeWorkers, months = 6) {
+export function buildMonthlyReports(incidents, activeWorkers) {
   const byMonth = {};
   incidents.forEach((i) => {
     const k = monthKey(i.createdAt);
     (byMonth[k] = byMonth[k] || []).push(i);
   });
   const now = new Date();
-  const reports = [];
-  for (let offset = 0; offset < months; offset++) {
-    const key = monthKey(new Date(now.getFullYear(), now.getMonth() - offset, 1).getTime());
+  const currentKey = monthKey(new Date(now.getFullYear(), now.getMonth(), 1).getTime());
+  const keys = Array.from(
+    new Set([currentKey, ...Object.keys(byMonth).filter((k) => k >= currentKey)]),
+  ).sort((a, b) => b.localeCompare(a));
+
+  return keys.map((key) => {
     const list = byMonth[key] || [];
     const ratio = activeWorkers === 0 ? 0 : Math.floor((list.length * 100) / (activeWorkers * 30));
     const safety = activeWorkers === 0 ? 100 : 100 - Math.min(100, Math.max(0, ratio));
-    reports.push({
+    return {
       monthKey: key,
       totalIncidents: list.length,
       safetyPercentage: safety,
@@ -307,9 +320,8 @@ export function buildMonthlyReports(incidents, activeWorkers, months = 6) {
       warningCount: list.filter((i) => i.severity === 'WARNING').length,
       dangerCount: list.filter((i) => i.severity === 'DANGER').length,
       emergencyCount: list.filter((i) => i.severity === 'EMERGENCY').length,
-    });
-  }
-  return reports;
+    };
+  });
 }
 
 // ---------------------------------------------------------------------- hooks
@@ -336,9 +348,9 @@ export function useContractorData(contractorId) {
   const [readings, setReadings] = useState({});
   const [now, setNow] = useState(Date.now());
 
-  // Re-evaluate staleness periodically, so a silent vest flips to Offline.
+  // Re-evaluate staleness periodically, so a silent vest flips to Offline in real time.
   useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 10_000);
+    const t = setInterval(() => setNow(Date.now()), 2_000);
     return () => clearInterval(t);
   }, []);
 
@@ -473,10 +485,13 @@ export function useContractorData(contractorId) {
     (snap) => {
       if (!snap.exists()) return setThresholds(DEFAULT_THRESHOLDS);
       const d = snap.data();
+      const rawOffline = num(d.offlineTimeoutSeconds);
       setThresholds({
         heartRateHigh: num(d.heartRateHigh) ?? DEFAULT_THRESHOLDS.heartRateHigh,
         temperatureHigh: num(d.temperatureHigh) ?? DEFAULT_THRESHOLDS.temperatureHigh,
-        offlineTimeoutSeconds: num(d.offlineTimeoutSeconds) ?? DEFAULT_THRESHOLDS.offlineTimeoutSeconds,
+        offlineTimeoutSeconds: (rawOffline != null && rawOffline > 0 && rawOffline < 60)
+          ? rawOffline
+          : DEFAULT_THRESHOLDS.offlineTimeoutSeconds,
       });
       return undefined;
     },
@@ -563,7 +578,10 @@ export function useContractorSsos(contractorId) {
       (qs) => setState({
         loading: false,
         error: null,
-        ssos: qs.docs.map(toUser).sort((a, b) => (a.fullName || a.email).localeCompare(b.fullName || b.email)),
+        ssos: qs.docs
+          .map(toUser)
+          .filter((u) => u.contractorId === contractorId)
+          .sort((a, b) => (a.fullName || a.email).localeCompare(b.fullName || b.email)),
       }),
       (err) => setState({ loading: false, error: err.message, ssos: [] }),
     );
@@ -587,7 +605,18 @@ export function useContractorSites(contractorId) {
         sites: qs.docs
           .map((d) => {
             const v = d.data();
-            return { id: d.id, name: v.name || d.id, location: v.location || '', active: v.active !== false };
+            const address = v.address || v.location || '';
+            return {
+              id: d.id,
+              projectId: v.projectId || d.id,
+              name: v.name || d.id,
+              location: address,
+              address,
+              startDate: v.startDate || '',
+              durationMonths: v.durationMonths != null && v.durationMonths !== '' ? Number(v.durationMonths) : null,
+              active: v.active !== false,
+              createdAt: toMillis(v.createdAt),
+            };
           })
           .filter((s) => s.active)
           .sort((a, b) => a.name.localeCompare(b.name)),
@@ -607,3 +636,185 @@ export const siteLabel = (sites, siteId) => {
   const site = sites.find((s) => s.id === siteId);
   return site ? site.name : siteId;
 };
+
+/**
+ * Creates a contractor-scoped project site in Firestore `projects/{siteId}`.
+ */
+export async function createContractorSite({
+  contractorId,
+  organizationId = null,
+  organizationName = null,
+  name,
+  address = '',
+  startDate = '',
+  durationMonths = null,
+}) {
+  const cleanName = String(name || '').trim();
+  const cleanAddress = String(address || '').trim();
+  const cleanStartDate = String(startDate || '').trim();
+  const cleanDuration =
+    durationMonths != null && durationMonths !== '' && Number.isFinite(Number(durationMonths))
+      ? Number(durationMonths)
+      : null;
+
+  const slug = cleanName.toUpperCase().replace(/[^A-Z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 16) || 'SITE';
+  const siteDocRef = doc(collection(db, 'projects'));
+  const siteId = `${slug}-${siteDocRef.id.slice(0, 5).toUpperCase()}`;
+
+  await setDoc(doc(db, 'projects', siteId), {
+    projectId: siteId,
+    name: cleanName,
+    location: cleanAddress,
+    address: cleanAddress,
+    startDate: cleanStartDate || null,
+    durationMonths: cleanDuration,
+    contractorId,
+    organizationId: organizationId || null,
+    organizationName: organizationName || null,
+    active: true,
+    createdAt: new Date(),
+  });
+  await logActivity(
+    `Contractor created project site: ${cleanName} (${siteId})`,
+    null,
+    organizationId || null,
+  );
+  return siteId;
+}
+
+/**
+ * Updates an existing contractor project site in Firestore `projects/{siteId}`.
+ */
+export async function updateContractorSite({
+  siteId,
+  organizationId = null,
+  name,
+  address = '',
+  startDate = '',
+  durationMonths = null,
+}) {
+  if (!siteId) throw new Error('Missing project site ID.');
+  const cleanName = String(name || '').trim();
+  const cleanAddress = String(address || '').trim();
+  const cleanStartDate = String(startDate || '').trim();
+  const cleanDuration =
+    durationMonths != null && durationMonths !== '' && Number.isFinite(Number(durationMonths))
+      ? Number(durationMonths)
+      : null;
+
+  await updateDoc(doc(db, 'projects', siteId), {
+    name: cleanName,
+    location: cleanAddress,
+    address: cleanAddress,
+    startDate: cleanStartDate || null,
+    durationMonths: cleanDuration,
+    updatedAt: new Date(),
+  });
+  await logActivity(
+    `Contractor updated project site: ${cleanName} (${siteId})`,
+    null,
+    organizationId || null,
+  );
+}
+
+/**
+ * Deletes a contractor project site (`projects/{siteId}`) and clears `siteId`
+ * on any assigned SSOs or workers belonging to this contractor.
+ */
+export async function deleteContractorSite({
+  siteId,
+  siteName = '',
+  contractorId = null,
+  organizationId = null,
+}) {
+  if (!siteId) throw new Error('Missing project site ID.');
+
+  if (contractorId) {
+    const [ssoRes, workerRes] = await Promise.allSettled([
+      getDocs(query(collection(db, 'users'), where('contractorId', '==', contractorId), limit(200))),
+      getDocs(query(collection(db, 'workers'), where('contractorId', '==', contractorId))),
+    ]);
+
+    const unlinks = [];
+    if (ssoRes.status === 'fulfilled') {
+      ssoRes.value.docs.forEach((d) => {
+        if (d.data()?.siteId === siteId) {
+          unlinks.push(updateDoc(doc(db, 'users', d.id), { siteId: null }));
+        }
+      });
+    } else {
+      console.warn('Skipping SSO siteId unlink query:', ssoRes.reason);
+    }
+    if (workerRes.status === 'fulfilled') {
+      workerRes.value.docs.forEach((d) => {
+        if (d.data()?.siteId === siteId) {
+          unlinks.push(updateDoc(doc(db, 'workers', d.id), { siteId: null }));
+        }
+      });
+    } else {
+      console.warn('Skipping worker siteId unlink query:', workerRes.reason);
+    }
+    if (unlinks.length > 0) {
+      await Promise.allSettled(unlinks);
+    }
+  }
+
+  await deleteDoc(doc(db, 'projects', siteId));
+  await logActivity(
+    `Contractor deleted project site: ${siteName || siteId} (${siteId})`,
+    null,
+    organizationId || null,
+  );
+}
+
+/**
+ * Deletes an SSO document in `users/{ssoUid}` along with all workers belonging
+ * to that SSO (matching `createdBy`, `ssoId`, or the SSO's assigned `siteId`),
+ * and unlinks any vests assigned to those workers.
+ */
+export async function deleteSsoWithWorkers({ contractorId, ssoUid, siteId = null }) {
+  if (!ssoUid) return 0;
+
+  let workerDocsToDelete = [];
+  if (contractorId) {
+    const q = query(collection(db, 'workers'), where('contractorId', '==', contractorId));
+    const snap = await getDocs(q);
+    workerDocsToDelete = snap.docs.filter((d) => {
+      const w = d.data();
+      return (
+        w.createdBy === ssoUid
+        || w.ssoId === ssoUid
+        || (siteId && w.siteId === siteId)
+      );
+    });
+  }
+
+  for (const wSnap of workerDocsToDelete) {
+    const workerId = wSnap.id;
+    const w = wSnap.data();
+    const assignedVest = typeof w.assignedVestId === 'string' ? w.assignedVestId.trim() : '';
+    if (assignedVest) {
+      try {
+        await updateDoc(doc(db, 'vests', assignedVest), {
+          assignedWorkerId: null,
+          status: 'AVAILABLE',
+          openAssignmentId: null,
+        });
+      } catch (e) {
+        console.warn(`Failed to unlink vest ${assignedVest}:`, e);
+      }
+      await Promise.allSettled([
+        remove(ref(rtdb, `vestsLive/${assignedVest}/assignedWorkerId`)),
+        remove(ref(rtdb, `vestToWorker/${assignedVest}`)),
+      ]);
+    }
+    await Promise.allSettled([
+      remove(ref(rtdb, `workerToVest/${workerId}`)),
+      remove(ref(rtdb, `liveReadings/${workerId}`)),
+    ]);
+    await deleteDoc(doc(db, 'workers', workerId));
+  }
+
+  await deleteDoc(doc(db, 'users', ssoUid));
+  return workerDocsToDelete.length;
+}

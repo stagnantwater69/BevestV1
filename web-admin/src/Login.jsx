@@ -13,13 +13,15 @@ import {
 import { doc, getDoc, setDoc, collection, query, where, getDocs, limit } from 'firebase/firestore';
 import { auth, db } from './firebase';
 import logo from './assets/bevest_logo.png';
-import { logActivity } from './activityLogger';
+import { logActivity, setActivityContext } from './activityLogger';
 import PhoneInput, { formatPhoneWithCountryCode } from './PhoneInput';
+import { validateEmail, liveEmailError } from './validation';
 
-const Login = ({ onLogin }) => {
+const Login = ({ onLogin, onBackToHome }) => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [loginSubmitted, setLoginSubmitted] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
@@ -28,6 +30,7 @@ const Login = ({ onLogin }) => {
   const [resetMethod, setResetMethod] = useState('email'); // 'email' | 'phone'
   const [resetEmail, setResetEmail] = useState('');
   const [resetPhone, setResetPhone] = useState('');
+  const [resetSubmitted, setResetSubmitted] = useState(false);
   const [phoneLookupMode, setPhoneLookupMode] = useState('email'); // 'email' | 'phone'
   const [resetLoading, setResetLoading] = useState(false);
   const [resetError, setResetError] = useState('');
@@ -74,6 +77,16 @@ const Login = ({ onLogin }) => {
   const handleLogin = async (e) => {
     e.preventDefault();
     setError('');
+    setLoginSubmitted(true);
+    const emailErr = validateEmail(email);
+    if (emailErr) {
+      setError(emailErr);
+      return;
+    }
+    if (!password) {
+      setError('Password is required.');
+      return;
+    }
     setLoading(true);
 
     try {
@@ -112,8 +125,13 @@ const Login = ({ onLogin }) => {
         } else {
           // Success: route to the role-specific web experience
           console.log(`${role} logged in successfully!`);
+          setActivityContext(userData.organizationId || null);
           if (role !== 'DEVELOPER') {
-            logActivity(`${role === 'ADMIN' ? 'Admin' : 'Contractor'} signed in: ${user.email}`, user.email);
+            logActivity(
+              `${role === 'ADMIN' ? 'Admin' : 'Contractor'} signed in: ${user.email}`,
+              user.email,
+              userData.organizationId || null
+            );
           }
 
           // Update local directory cache for password recovery lookup
@@ -315,8 +333,10 @@ const Login = ({ onLogin }) => {
 
   const handleResetPasswordEmail = async (e) => {
     e.preventDefault();
-    if (!resetEmail.trim()) {
-      setResetError('Please enter your registered email address.');
+    setResetSubmitted(true);
+    const emailErr = validateEmail(resetEmail);
+    if (emailErr) {
+      setResetError(emailErr);
       return;
     }
     setResetError('');
@@ -382,7 +402,7 @@ const Login = ({ onLogin }) => {
   };
 
   // Dispatch real SMS verification code via Firebase Authentication
-  const dispatchFirebaseSms = async (rawPhone, email, docId) => {
+  const dispatchFirebaseSms = async (rawPhone, email, docId, organizationId = null) => {
     const e164 = toE164(rawPhone);
     if (!e164 || e164.length < 8) {
       throw new Error('The registered phone number is invalid for SMS delivery.');
@@ -395,7 +415,7 @@ const Login = ({ onLogin }) => {
 
     const confirmation = await signInWithPhoneNumber(auth, e164, verifier);
     setConfirmationResult(confirmation);
-    setPhoneFoundData({ phone: rawPhone, e164, email, docId });
+    setPhoneFoundData({ phone: rawPhone, e164, email, docId, organizationId });
     setResendTimer(60);
     setPhoneStep('otp');
     setOtpCode('');
@@ -412,8 +432,9 @@ const Login = ({ onLogin }) => {
 
       if (phoneLookupMode === 'email') {
         const emailToTest = resetEmail.trim();
-        if (!emailToTest) {
-          setResetError('Please enter your registered email address.');
+        const emailErr = validateEmail(emailToTest);
+        if (emailErr) {
+          setResetError(emailErr);
           setResetLoading(false);
           return;
         }
@@ -427,7 +448,12 @@ const Login = ({ onLogin }) => {
           return;
         }
 
-        targetAccount = { phone: result.phone, email: emailToTest, docId: result.docId };
+        targetAccount = {
+          phone: result.phone,
+          email: emailToTest,
+          docId: result.docId,
+          organizationId: result.data?.organizationId || null,
+        };
       } else {
         if (!resetPhone.trim()) {
           setResetError('Please enter your registered phone number.');
@@ -442,12 +468,22 @@ const Login = ({ onLogin }) => {
           return;
         }
 
-        targetAccount = { phone: result.phone, email: result.email, docId: result.docId };
+        targetAccount = {
+          phone: result.phone,
+          email: result.email,
+          docId: result.docId,
+          organizationId: result.data?.organizationId || null,
+        };
       }
 
       // Found registered phone: Dispatch SMS via Firebase Authentication
       try {
-        await dispatchFirebaseSms(targetAccount.phone, targetAccount.email, targetAccount.docId);
+        await dispatchFirebaseSms(
+          targetAccount.phone,
+          targetAccount.email,
+          targetAccount.docId,
+          targetAccount.organizationId
+        );
       } catch (smsErr) {
         console.error('Firebase SMS dispatch error:', smsErr);
         if (smsErr.code === 'auth/operation-not-allowed') {
@@ -557,7 +593,11 @@ const Login = ({ onLogin }) => {
         try {
           await sendPasswordResetEmail(auth, phoneFoundData.email);
         } catch (_) {}
-        logActivity(`Password reset via SMS verification for ${phoneFoundData.email}`, phoneFoundData.email);
+        logActivity(
+          `Password reset via SMS verification for ${phoneFoundData.email}`,
+          phoneFoundData.email,
+          phoneFoundData.organizationId || null
+        );
       }
 
       // 3. Cleanly sign out of temporary SMS session
@@ -579,6 +619,17 @@ const Login = ({ onLogin }) => {
       <div className="login-card mobile-style-card">
         {/* Invisible reCAPTCHA container for Firebase Phone SMS Authentication */}
         <div id="recaptcha-container"></div>
+
+        {!isForgotMode && onBackToHome && (
+          <button
+            type="button"
+            className="back-to-login-btn"
+            onClick={onBackToHome}
+            style={{ marginBottom: '0.75rem' }}
+          >
+            <FiArrowLeft /> Back to Home
+          </button>
+        )}
 
         {/* Mobile Header: Logo + Motto Band */}
         <div className="mobile-header-section">
@@ -667,23 +718,30 @@ const Login = ({ onLogin }) => {
                   </button>
                 </div>
               ) : (
-                <form onSubmit={handleResetPasswordEmail}>
-                  <div className="form-group">
-                    <div className="form-header">
-                      <label className="form-label">REGISTERED EMAIL</label>
-                    </div>
-                    <div className="input-wrapper">
-                      <input
-                        type="email"
-                        className="form-input"
-                        placeholder="name@company.com"
-                        value={resetEmail}
-                        onChange={(e) => setResetEmail(e.target.value)}
-                        required
-                        autoFocus
-                      />
-                    </div>
-                  </div>
+                <form onSubmit={handleResetPasswordEmail} noValidate>
+                  {(() => {
+                    const err = liveEmailError(resetEmail);
+                    const isInvalid = Boolean(err) || (resetSubmitted && !resetEmail.trim());
+                    return (
+                      <div className="form-group">
+                        <div className="form-header">
+                          <label className="form-label">REGISTERED EMAIL</label>
+                        </div>
+                        <div className="input-wrapper">
+                          <input
+                            type="email"
+                            className={`form-input${isInvalid ? ' input-error' : ''}`}
+                            placeholder="name@company.com"
+                            value={resetEmail}
+                            onChange={(e) => setResetEmail(e.target.value)}
+                            required
+                            autoFocus
+                          />
+                        </div>
+                        {err && <div className="field-error-text">{err}</div>}
+                      </div>
+                    );
+                  })()}
 
                   <button type="submit" className="submit-btn" disabled={resetLoading}>
                     {resetLoading ? 'Sending Reset Link...' : 'Send Reset Link'}
@@ -736,7 +794,7 @@ const Login = ({ onLogin }) => {
                 )}
 
                 {phoneStep === 'lookup' && (
-                  <form onSubmit={handlePhoneLookup}>
+                  <form onSubmit={handlePhoneLookup} noValidate>
                     {phoneLookupMode === 'email' ? (
                       <div className="form-group">
                         <div className="form-header">
@@ -984,23 +1042,39 @@ const Login = ({ onLogin }) => {
           <div>
             {error && <div className="error-message" style={{ marginBottom: '1.25rem' }}>{error}</div>}
 
-            <form onSubmit={handleLogin} className="mobile-login-form">
+            <form onSubmit={handleLogin} className="mobile-login-form" noValidate>
               {/* Email Input */}
-              <div className="mobile-input-box">
-                <FiMail className="mobile-input-icon" />
-                <input
-                  type="email"
-                  className="mobile-input-field"
-                  placeholder="Email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  required
-                  autoComplete="email"
-                />
-              </div>
+              {(() => {
+                const emailErr = liveEmailError(email);
+                const isInvalid = Boolean(emailErr) || (loginSubmitted && !email.trim());
+                return (
+                  <div style={{ width: '100%', marginBottom: '1.15rem' }}>
+                    <div
+                      className={`mobile-input-box${isInvalid ? ' input-error' : ''}`}
+                      style={{ marginBottom: 0 }}
+                    >
+                      <FiMail className="mobile-input-icon" />
+                      <input
+                        type="email"
+                        className="mobile-input-field"
+                        placeholder="Email"
+                        value={email}
+                        onChange={(e) => setEmail(e.target.value)}
+                        required
+                        autoComplete="email"
+                      />
+                    </div>
+                    {emailErr && (
+                      <div className="field-error-text" style={{ marginTop: '0.35rem', paddingLeft: '0.25rem' }}>
+                        {emailErr}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Password Input with Visibility Toggle */}
-              <div className="mobile-input-box">
+              <div className={`mobile-input-box${loginSubmitted && !password ? ' input-error' : ''}`}>
                 <FiLock className="mobile-input-icon" />
                 <input
                   type={showPassword ? 'text' : 'password'}

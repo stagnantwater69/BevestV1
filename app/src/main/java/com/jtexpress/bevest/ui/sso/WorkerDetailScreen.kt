@@ -26,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apartment
 import androidx.compose.material.icons.outlined.Badge
 import androidx.compose.material.icons.outlined.Cake
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Phone
@@ -110,6 +111,7 @@ fun WorkerDetailScreen(
     val state = viewModel.state.collectAsStateWithLifecycle().value
     val palette = LocalStatusPalette.current
     var confirmResponse by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
     var showVitalLogs by remember { mutableStateOf(false) }
 
     if (showVitalLogs) {
@@ -119,7 +121,7 @@ fun WorkerDetailScreen(
                 listOf(
                     VitalLogEntry(
                         timestamp = if (r.timestamp > 0L) r.timestamp else System.currentTimeMillis(),
-                        heartRate = r.heartRate,
+                        heartRate = r.heartRate?.takeIf { it > 0 },
                         temperature = r.temperature,
                     ),
                 )
@@ -143,6 +145,13 @@ fun WorkerDetailScreen(
             if (canControl && state.worker != null) {
                 IconButton(onClick = { onEdit(workerId) }) {
                     Icon(Icons.Outlined.Edit, contentDescription = "Edit worker")
+                }
+                IconButton(onClick = { confirmDelete = true }) {
+                    Icon(
+                        Icons.Outlined.Delete,
+                        contentDescription = "Delete worker",
+                        tint = palette.danger,
+                    )
                 }
             }
         },
@@ -170,7 +179,7 @@ fun WorkerDetailScreen(
                     IdentityHeader(
                         name = worker.fullName.ifBlank { worker.workerId },
                         photoUrl = worker.photoUrl,
-                        vestId = worker.assignedVestId,
+                        vestId = worker.assignedVestId ?: reading?.vestId?.takeIf { it.isNotBlank() },
                         status = state.status,
                         stale = state.stale,
                         lastUpdate = reading?.timestamp?.takeIf { it > 0 },
@@ -188,6 +197,7 @@ fun WorkerDetailScreen(
 
                     VitalSignsCombinedCard(
                         heartRate = reading?.heartRate,
+                        hrContact = reading?.hrContact,
                         temperature = reading?.temperature,
                         hrStatus = state.hrStatus,
                         tempStatus = state.tempStatus,
@@ -352,6 +362,11 @@ fun WorkerDetailScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                        Spacer(Modifier.height(Spacing.xs))
+                        DangerButton(
+                            text = "Delete worker profile",
+                            onClick = { confirmDelete = true },
+                        )
                     }
 
                     state.actionMessage?.let { SuccessNote(it) }
@@ -359,6 +374,19 @@ fun WorkerDetailScreen(
                 }
             }
         }
+    }
+
+    if (confirmDelete) {
+        ConfirmationDialog(
+            title = "Delete this worker?",
+            message = "This will permanently remove ${state.worker?.fullName?.ifBlank { workerId } ?: workerId} and unassign any paired vest.",
+            confirmLabel = "Delete",
+            onConfirm = {
+                confirmDelete = false
+                viewModel.deleteWorker(onDeleted = onBack)
+            },
+            onDismiss = { confirmDelete = false },
+        )
     }
 
     if (confirmResponse) {
@@ -383,6 +411,7 @@ fun WorkerDetailScreen(
 @Composable
 private fun VitalSignsCombinedCard(
     heartRate: Int?,
+    hrContact: Boolean?,
     temperature: Double?,
     hrStatus: SafetyStatus,
     tempStatus: SafetyStatus,
@@ -392,9 +421,13 @@ private fun VitalSignsCombinedCard(
     onClick: () -> Unit,
 ) {
     val palette = LocalStatusPalette.current
-    val hrColor = when (hrStatus) {
-        SafetyStatus.DANGER, SafetyStatus.EMERGENCY -> palette.danger
-        SafetyStatus.WARNING -> palette.warning
+    val hasValidHr = heartRate != null && heartRate > 0
+    val isMeasuringHr = !hasValidHr && hrContact == true
+    val isNoHrContact = !hasValidHr && (hrContact == false || (hrContact == null && heartRate != null))
+    val hrColor = when {
+        isNoHrContact || isMeasuringHr -> palette.offline
+        hrStatus == SafetyStatus.DANGER || hrStatus == SafetyStatus.EMERGENCY -> palette.danger
+        hrStatus == SafetyStatus.WARNING -> palette.warning
         else -> palette.normal
     }
     val tempColor = when (tempStatus) {
@@ -480,15 +513,19 @@ private fun VitalSignsCombinedCard(
                     }
                     Row(verticalAlignment = Alignment.Bottom) {
                         Text(
-                            text = heartRate?.toString() ?: "—",
+                            text = when {
+                                hasValidHr -> heartRate.toString()
+                                isMeasuringHr -> "..."
+                                else -> "—"
+                            },
                             style = VitalStyle,
-                            color = if (!stale && hrStatus != SafetyStatus.NORMAL) {
-                                hrColor
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
+                            color = when {
+                                !stale && hasValidHr && hrStatus != SafetyStatus.NORMAL -> hrColor
+                                !hasValidHr -> MaterialTheme.colorScheme.onSurfaceVariant
+                                else -> MaterialTheme.colorScheme.onSurface
                             },
                         )
-                        if (heartRate != null) {
+                        if (hasValidHr) {
                             Text(
                                 text = " BPM",
                                 style = MaterialTheme.typography.titleMedium,
@@ -501,24 +538,65 @@ private fun VitalSignsCombinedCard(
                             )
                         }
                     }
-                    if (!stale && hrStatus != SafetyStatus.NORMAL) {
+                    if (!stale && isNoHrContact) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.warning.copy(alpha = 0.14f),
+                        ) {
+                            Text(
+                                text = "No skin contact",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.warning,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                        Text(
+                            text = "Sensor not touching skin",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else if (!stale && isMeasuringHr) {
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = palette.offline.copy(alpha = 0.14f),
+                        ) {
+                            Text(
+                                text = "Measuring...",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            )
+                        }
+                        Text(
+                            text = "Detecting pulse",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else if (!stale && hasValidHr && hrStatus != SafetyStatus.NORMAL) {
                         Text(
                             text = if (hrStatus == SafetyStatus.DANGER) "Danger threshold reached" else "Warning threshold reached",
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.SemiBold,
                             color = hrColor,
                         )
-                    } else if (ageBracket != null) {
+                    }
+                    if (ageBracket != null) {
                         Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                             Text(
-                                text = "Warn ≥${ageBracket.hrWarning}",
+                                text = "Warn ≤${ageBracket.hrLowWarning} / ≥${ageBracket.hrWarning}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 softWrap = false,
                             )
                             Text(
-                                text = "Danger ≥${ageBracket.hrDanger}",
+                                text = "Danger ≤${ageBracket.hrLowDanger} / ≥${ageBracket.hrDanger}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -586,17 +664,18 @@ private fun VitalSignsCombinedCard(
                             fontWeight = FontWeight.SemiBold,
                             color = tempColor,
                         )
-                    } else if (ageBracket != null) {
+                    }
+                    if (ageBracket != null) {
                         Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
                             Text(
-                                text = "Warn ≥${"%.1f".format(ageBracket.tempWarning)}°",
+                                text = "Warn ≤${"%.1f".format(ageBracket.tempLowWarning)}° / ≥${"%.1f".format(ageBracket.tempWarning)}°",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 softWrap = false,
                             )
                             Text(
-                                text = "Danger ≥${"%.1f".format(ageBracket.tempDanger)}°",
+                                text = "Danger ≤${"%.1f".format(ageBracket.tempLowDanger)}° / ≥${"%.1f".format(ageBracket.tempDanger)}°",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -691,16 +770,18 @@ private fun VitalLogsSheet(
                     contentPadding = PaddingValues(bottom = Spacing.xxl),
                 ) {
                     items(logs, key = { it.timestamp }) { entry ->
+                        val validEntryHr = entry.heartRate?.takeIf { it > 0 }
                         val hrTint = when {
-                            entry.heartRate == null || ageBracket == null -> palette.normal
-                            entry.heartRate >= ageBracket.hrDanger -> palette.danger
-                            entry.heartRate >= ageBracket.hrWarning -> palette.warning
+                            validEntryHr == null -> palette.offline
+                            ageBracket == null -> palette.normal
+                            validEntryHr >= ageBracket.hrDanger || validEntryHr <= ageBracket.hrLowDanger -> palette.danger
+                            validEntryHr >= ageBracket.hrWarning || validEntryHr <= ageBracket.hrLowWarning -> palette.warning
                             else -> palette.normal
                         }
                         val tempTint = when {
                             entry.temperature == null || ageBracket == null -> palette.normal
-                            entry.temperature >= ageBracket.tempDanger -> palette.danger
-                            entry.temperature >= ageBracket.tempWarning -> palette.warning
+                            entry.temperature >= ageBracket.tempDanger || entry.temperature <= ageBracket.tempLowDanger -> palette.danger
+                            entry.temperature >= ageBracket.tempWarning || entry.temperature <= ageBracket.tempLowWarning -> palette.warning
                             else -> palette.normal
                         }
                         Surface(
@@ -740,10 +821,14 @@ private fun VitalLogsSheet(
                                         modifier = Modifier.size(16.dp),
                                     )
                                     Text(
-                                        entry.heartRate?.let { "$it BPM" } ?: "—",
+                                        validEntryHr?.let { "$it BPM" } ?: "No contact",
                                         style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                        color = if (hrTint != palette.normal) hrTint else MaterialTheme.colorScheme.onSurface,
+                                        fontWeight = if (validEntryHr != null) FontWeight.Medium else FontWeight.Normal,
+                                        color = when {
+                                            validEntryHr == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            hrTint != palette.normal -> hrTint
+                                            else -> MaterialTheme.colorScheme.onSurface
+                                        },
                                     )
                                 }
                                 Row(
@@ -884,7 +969,11 @@ private fun LocationCard(
     ) {
         Column {
             if (lat != null && lng != null) {
-                val pin = remember(lat, lng, workerName, status, stale) {
+                val locSource = reading.locationSource?.uppercase()
+                val isWifiLoc = locSource == "WIFI"
+                val isNetworkLoc = locSource == "NETWORK"
+                val accMeters = reading.locationAccuracyM?.toInt()
+                val pin = remember(lat, lng, workerName, status, stale, locSource, accMeters) {
                     OsmPin(
                         id = reading.workerId.ifBlank { workerName },
                         latitude = lat,
@@ -892,6 +981,11 @@ private fun LocationCard(
                         title = workerName,
                         snippet = buildString {
                             append(status.label())
+                            if (isWifiLoc) {
+                                append(if (accMeters != null) " · Wi-Fi approx. (±${accMeters}m)" else " · Wi-Fi approx.")
+                            } else if (isNetworkLoc) {
+                                append(" · Network approx.")
+                            }
                             if (stale) append(" · Last known position")
                         },
                         status = status,
@@ -910,47 +1004,70 @@ private fun LocationCard(
                         followSinglePin = true,
                     )
                 }
-                Row(
+                Column(
                     Modifier
-                        .padding(horizontal = Spacing.lg, vertical = Spacing.md)
-                        .fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                        .fillMaxWidth()
+                        .padding(horizontal = Spacing.lg, vertical = Spacing.md),
+                    verticalArrangement = Arrangement.spacedBy(Spacing.xs),
                 ) {
-                    Column(Modifier.weight(1f)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(Spacing.xs),
-                        ) {
-                            Text(
-                                "GPS COORDINATES",
-                                style = EyebrowStyle,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            if (stale) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = when {
+                                isWifiLoc -> if (accMeters != null) "WI-FI APPROX. (±${accMeters}M)" else "WI-FI APPROX."
+                                isNetworkLoc -> "NETWORK APPROX."
+                                else -> "GPS COORDINATES"
+                            },
+                            style = EyebrowStyle,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                        if (stale) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = palette.offline.copy(alpha = 0.12f),
+                            ) {
                                 Text(
-                                    "· Last known",
+                                    text = "Last known",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = palette.offline,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                                 )
                             }
                         }
-                        Text(
-                            "%.6f, %.6f".format(lat, lng),
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
-                        )
                     }
+                    Text(
+                        text = "%.6f, %.6f".format(lat, lng),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                     TextButton(
                         onClick = { openExternalMap(context, lat, lng, workerName) },
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                            horizontal = 0.dp,
+                            vertical = 4.dp,
+                        ),
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.OpenInNew,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp),
                         )
-                        Spacer(Modifier.width(4.dp))
-                        Text("Open in Maps")
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Open in Google Maps",
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             } else {

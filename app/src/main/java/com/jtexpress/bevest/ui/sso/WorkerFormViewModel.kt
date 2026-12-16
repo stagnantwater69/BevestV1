@@ -3,6 +3,8 @@ package com.jtexpress.bevest.ui.sso
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.firestore.FirebaseFirestore
 import com.jtexpress.bevest.domain.model.ProjectSite
 import com.jtexpress.bevest.domain.model.SafetyStatus
 import com.jtexpress.bevest.domain.model.Worker
@@ -19,6 +21,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 import javax.inject.Inject
 
 data class WorkerFormState(
@@ -26,6 +29,7 @@ data class WorkerFormState(
     val loaded: Boolean = false,
     val workerId: String = "",
     val firstName: String = "",
+    val middleName: String = "",
     val lastName: String = "",
     val phone: String = "",
     val birthday: String = "",
@@ -52,10 +56,13 @@ class WorkerFormViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val workerRepository: WorkerRepository,
     private val projectRepository: ProjectRepository,
+    private val auth: FirebaseAuth,
+    private val firestore: FirebaseFirestore,
 ) : ViewModel() {
 
     private val editingId: String? = savedStateHandle.get<String>("workerId")
     private var contractorId: String? = null
+    private var organizationId: String? = null
     private var defaultSiteId: String? = null
     private var pendingPhoto: ByteArray? = null
 
@@ -68,10 +75,38 @@ class WorkerFormViewModel @Inject constructor(
         defaultSiteId = site
 
         viewModelScope.launch {
-            // Projects the operator can assign a worker to.
-            val projects = contractor?.let {
+            var resolvedContractor = contractor?.takeIf { it.isNotBlank() }
+            val uid = auth.currentUser?.uid
+            if (uid != null) {
+                val userSnap = runCatching { firestore.collection("users").document(uid).get().await() }.getOrNull()
+                if (resolvedContractor == null) {
+                    resolvedContractor = userSnap?.getString("contractorId")?.takeIf { it.isNotBlank() }
+                }
+                if (defaultSiteId.isNullOrBlank()) {
+                    defaultSiteId = userSnap?.getString("siteId")?.takeIf { it.isNotBlank() }
+                }
+                organizationId = userSnap?.getString("organizationId")?.takeIf { it.isNotBlank() }
+            }
+            contractorId = resolvedContractor
+
+            // Projects the operator can assign a worker to (created by their Contractor).
+            val projects = resolvedContractor?.let {
                 (projectRepository.observeProjects(it).first() as? Outcome.Success)?.data
             }.orEmpty()
+
+            if (resolvedContractor != null) {
+                viewModelScope.launch {
+                    projectRepository.observeProjects(resolvedContractor).collect { outcome ->
+                        val liveProjects = (outcome as? Outcome.Success)?.data ?: return@collect
+                        _state.update { cur ->
+                            cur.copy(
+                                projects = liveProjects,
+                                selectedProjectId = cur.selectedProjectId ?: defaultSiteId ?: liveProjects.firstOrNull()?.projectId,
+                            )
+                        }
+                    }
+                }
+            }
 
             if (editingId == null) {
                 _state.update {
@@ -79,7 +114,7 @@ class WorkerFormViewModel @Inject constructor(
                         loaded = true,
                         workerId = generateWorkerId(defaultSiteId),
                         projects = projects,
-                        selectedProjectId = site ?: projects.firstOrNull()?.projectId,
+                        selectedProjectId = defaultSiteId ?: projects.firstOrNull()?.projectId,
                     )
                 }
             } else {
@@ -92,6 +127,7 @@ class WorkerFormViewModel @Inject constructor(
                                 loaded = true,
                                 workerId = r.data.workerId,
                                 firstName = r.data.firstName,
+                                middleName = r.data.middleName,
                                 lastName = r.data.lastName,
                                 phone = r.data.phone,
                                 birthday = bday,
@@ -135,6 +171,7 @@ class WorkerFormViewModel @Inject constructor(
     }
 
     fun onFirstName(v: String) = _state.update { it.copy(firstName = v, firstNameError = null) }
+    fun onMiddleName(v: String) = _state.update { it.copy(middleName = v) }
     fun onLastName(v: String) = _state.update { it.copy(lastName = v, lastNameError = null) }
     fun onPhone(v: String) = _state.update { it.copy(phone = v, phoneError = null) }
     fun onBirthday(v: String) = _state.update {
@@ -183,6 +220,7 @@ class WorkerFormViewModel @Inject constructor(
         val worker = Worker(
             workerId = s.workerId,
             firstName = s.firstName.trim(),
+            middleName = s.middleName.trim(),
             lastName = s.lastName.trim(),
             phone = Validators.formatPhoneWithCountryCode(s.phone),
             birthday = bday,
@@ -191,6 +229,7 @@ class WorkerFormViewModel @Inject constructor(
             jobPosition = s.jobPosition.trim().takeIf { it.isNotBlank() },
             photoUrl = s.photoUrl,
             contractorId = contractorId,
+            organizationId = organizationId,
             siteId = siteId,
             active = s.active,
         )
@@ -214,6 +253,7 @@ class WorkerFormViewModel @Inject constructor(
             val worker = Worker(
                 workerId = candidate,
                 firstName = s.firstName.trim(),
+                middleName = s.middleName.trim(),
                 lastName = s.lastName.trim(),
                 phone = Validators.formatPhoneWithCountryCode(s.phone),
                 birthday = bday,
@@ -222,7 +262,9 @@ class WorkerFormViewModel @Inject constructor(
                 jobPosition = s.jobPosition.trim().takeIf { it.isNotBlank() },
                 photoUrl = s.photoUrl,
                 contractorId = contractorId,
+                organizationId = organizationId,
                 siteId = siteId,
+                createdBy = auth.currentUser?.uid,
                 assignedVestId = null,
                 currentStatus = SafetyStatus.OFFLINE,
                 active = true,
@@ -276,6 +318,16 @@ class WorkerFormViewModel @Inject constructor(
         val id = _state.value.workerId
         viewModelScope.launch {
             when (val r = workerRepository.setActive(id, false)) {
+                is Outcome.Success -> _state.update { it.copy(saved = true) }
+                is Outcome.Failure -> _state.update { it.copy(formError = r.error.message) }
+            }
+        }
+    }
+
+    fun deleteWorker() {
+        val id = _state.value.workerId
+        viewModelScope.launch {
+            when (val r = workerRepository.deleteWorker(id)) {
                 is Outcome.Success -> _state.update { it.copy(saved = true) }
                 is Outcome.Failure -> _state.update { it.copy(formError = r.error.message) }
             }

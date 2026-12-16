@@ -36,11 +36,14 @@ fun calculateAgeFromBirthdate(birthdate: String?): Int? {
 data class User(
     val uid: String = "",
     val firstName: String = "",
+    val middleName: String = "",
     val lastName: String = "",
+    val suffix: String = "",
     val email: String = "",
     val phone: String = "",
     val role: UserRole = UserRole.UNKNOWN,
     val contractorId: String? = null,
+    val organizationId: String? = null,
     val siteId: String? = null,
     val active: Boolean = true,
     /** Contractors only; null means no plan chosen yet. */
@@ -48,7 +51,17 @@ data class User(
     /** Signed up with a temporary password that hasn't been replaced yet. */
     val mustChangePassword: Boolean = false,
 ) {
-    val fullName: String get() = listOf(firstName, lastName).filter { it.isNotBlank() }.joinToString(" ")
+    val fullName: String get() = listOf(firstName, middleName, lastName, suffix).filter { it.isNotBlank() }.joinToString(" ")
+    val formalFullName: String get() {
+        val f = firstName.trim()
+        val l = lastName.trim()
+        val m = middleName.trim()
+        val s = suffix.trim()
+        if (f.isEmpty() && l.isEmpty()) return email.trim()
+        val middleInitial = m.firstOrNull()?.let { "${it.uppercaseChar()}." } ?: ""
+        val tail = listOf(f, middleInitial, s).filter { it.isNotEmpty() }.joinToString(" ")
+        return listOf(l, tail).filter { it.isNotEmpty() }.joinToString(", ")
+    }
 }
 
 val WORKER_JOB_POSITIONS = listOf(
@@ -71,6 +84,7 @@ val WORKER_JOB_POSITIONS = listOf(
 data class Worker(
     val workerId: String = "",
     val firstName: String = "",
+    val middleName: String = "",
     val lastName: String = "",
     val phone: String = "",
     val birthday: String? = null,
@@ -79,12 +93,14 @@ data class Worker(
     val jobPosition: String? = null,
     val photoUrl: String? = null,
     val contractorId: String? = null,
+    val organizationId: String? = null,
     val siteId: String? = null,
+    val createdBy: String? = null,
     val assignedVestId: String? = null,
     val currentStatus: SafetyStatus = SafetyStatus.OFFLINE,
     val active: Boolean = true,
 ) {
-    val fullName: String get() = listOf(firstName, lastName).filter { it.isNotBlank() }.joinToString(" ")
+    val fullName: String get() = listOf(firstName, middleName, lastName).filter { it.isNotBlank() }.joinToString(" ")
     val effectiveAge: Int? get() = age ?: calculateAgeFromBirthdate(birthday)
 }
 
@@ -97,7 +113,9 @@ data class Vest(
     val lastSeen: Long? = null,
     val inCompanyDirectory: Boolean = false,
     val companyId: String? = null,
+    val organizationId: String? = null,
     val siteId: String? = null,
+    val addedBySsoUid: String? = null,
     val macAddress: String? = null,
     val serialNumber: String? = null,
     val wifiSsid: String? = null,
@@ -108,18 +126,33 @@ data class SensorReading(
     val workerId: String = "",
     val vestId: String = "",
     val heartRate: Int? = null,
+    val hrContact: Boolean? = null,
     val temperature: Double? = null,
     val motionState: MotionState = MotionState.UNKNOWN,
     val fallDetected: Boolean = false,
     val latitude: Double? = null,
     val longitude: Double? = null,
+    val gpsFixed: Boolean = false,
+    val locationSource: String? = null,
+    val locationAccuracyM: Double? = null,
     val batteryPercent: Int? = null,
     val wifiRssi: Int? = null,
     val safetyResponse: SafetyResponseState = SafetyResponseState.NONE,
     val timestamp: Long = 0L,
     /** Written by the in-app simulator, which raises and escalates its own alerts. */
     val simulated: Boolean = false,
-)
+) {
+    /**
+     * True when the MAX30102 pulse sensor detects skin/finger contact (`irValue >= 50000`).
+     * Falls back to `heartRate > 0` for older firmware payloads that omit `hrContact`.
+     */
+    val hasHeartRateContact: Boolean
+        get() = when (hrContact) {
+            true -> true
+            false -> false
+            null -> (heartRate ?: 0) > 0
+        }
+}
 
 data class VitalLogEntry(
     val timestamp: Long = 0L,

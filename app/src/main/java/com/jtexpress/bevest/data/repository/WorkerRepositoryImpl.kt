@@ -1,5 +1,7 @@
 package com.jtexpress.bevest.data.repository
 
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
@@ -26,6 +28,8 @@ import javax.inject.Singleton
 class WorkerRepositoryImpl @Inject constructor(
     private val firestore: FirebaseFirestore,
     private val storage: FirebaseStorage,
+    private val database: FirebaseDatabase,
+    private val auth: FirebaseAuth,
 ) : WorkerRepository {
 
     private val workers get() = firestore.collection(FirebasePaths.WORKERS)
@@ -41,29 +45,36 @@ class WorkerRepositoryImpl @Inject constructor(
             query.snapshots(),
             vests.snapshots(),
         ) { workersSnap, vestsSnap ->
+            val currentUid = auth.currentUser?.uid
             val vestOwners = vestOwnersOf(vestsSnap)
             val list = workersSnap.documents.map { doc ->
                 val w = doc.toWorker()
                 val assigned = w.assignedVestId
-                if (assigned != null && !isValidAssignment(vestOwners, assigned, w.workerId)) {
-                    // Vest was deleted from database! Automatically self-heal worker record
-                    // Only persist the repair when the vest list came from the server, so a
-                    // partial offline cache can never wipe a valid assignment.
-                    if (!vestsSnap.metadata.isFromCache) doc.reference.update("assignedVestId", null)
-                    w.copy(assignedVestId = null)
-                } else {
-                    w
+                val reverseVestId = vestOwners.entries.firstOrNull { it.value == w.workerId }?.key
+                when {
+                    assigned != null && isValidAssignment(vestOwners, assigned, w.workerId) -> w
+                    reverseVestId != null -> {
+                        if (!vestsSnap.metadata.isFromCache && !workersSnap.metadata.isFromCache) {
+                            doc.reference.update("assignedVestId", reverseVestId)
+                        }
+                        w.copy(assignedVestId = reverseVestId)
+                    }
+                    assigned != null -> {
+                        if (!vestsSnap.metadata.isFromCache && !workersSnap.metadata.isFromCache) {
+                            doc.reference.update("assignedVestId", null)
+                        }
+                        w.copy(assignedVestId = null)
+                    }
+                    else -> w
                 }
             }
-            val filtered = if (targetSite != null) {
-                val matched = list.filter { it.siteId.equals(targetSite, ignoreCase = true) }
-                matched.ifEmpty {
-                    if (contractorId != null) {
-                        list.filter { it.contractorId == contractorId }.ifEmpty { list }
-                    } else {
-                        list
-                    }
-                }
+            val filtered = if (contractorId == null && currentUid != null) {
+                // SSO Data Isolation: an SSO only sees the workers that this SSO account created
+                list.filter { it.createdBy == currentUid }
+            } else if (targetSite != null) {
+                list.filter { it.siteId.equals(targetSite, ignoreCase = true) }
+            } else if (contractorId != null) {
+                list.filter { it.contractorId == contractorId }
             } else {
                 list
             }
@@ -82,12 +93,24 @@ class WorkerRepositoryImpl @Inject constructor(
                 val vestOwners = vestOwnersOf(vestsSnap)
                 val w = snap.toWorker()
                 val assigned = w.assignedVestId
-                if (assigned != null && !isValidAssignment(vestOwners, assigned, w.workerId)) {
-                    if (!vestsSnap.metadata.isFromCache) snap.reference.update("assignedVestId", null)
-                    Outcome.Success(w.copy(assignedVestId = null))
-                } else {
-                    Outcome.Success(w)
+                val reverseVestId = vestOwners.entries.firstOrNull { it.value == w.workerId }?.key
+                val resolved = when {
+                    assigned != null && isValidAssignment(vestOwners, assigned, w.workerId) -> w
+                    reverseVestId != null -> {
+                        if (!vestsSnap.metadata.isFromCache && !snap.metadata.isFromCache) {
+                            snap.reference.update("assignedVestId", reverseVestId)
+                        }
+                        w.copy(assignedVestId = reverseVestId)
+                    }
+                    assigned != null -> {
+                        if (!vestsSnap.metadata.isFromCache && !snap.metadata.isFromCache) {
+                            snap.reference.update("assignedVestId", null)
+                        }
+                        w.copy(assignedVestId = null)
+                    }
+                    else -> w
                 }
+                Outcome.Success(resolved)
             }
         }.retryReporting()
 
@@ -96,18 +119,36 @@ class WorkerRepositoryImpl @Inject constructor(
         if (snap.exists()) {
             val w = snap.toWorker()
             val assigned = w.assignedVestId
-            if (assigned != null) {
+            val validForward = if (assigned != null) {
                 val vestSnap = vests.document(assigned).get().await()
                 val owner = vestSnap.getString("assignedWorkerId")?.takeIf { it.isNotBlank() }
                 val inDirectory = vestSnap.getBoolean("inCompanyDirectory") == true
-                if (!vestSnap.exists() || !inDirectory || owner != w.workerId) {
-                    workers.document(workerId).update("assignedVestId", null)
-                    Outcome.Success(w.copy(assignedVestId = null))
-                } else {
-                    Outcome.Success(w)
-                }
+                vestSnap.exists() && inDirectory && owner == w.workerId
             } else {
+                false
+            }
+            if (validForward) {
                 Outcome.Success(w)
+            } else {
+                val reverseSnap = vests
+                    .whereEqualTo("assignedWorkerId", w.workerId)
+                    .get()
+                    .await()
+                    .documents
+                    .firstOrNull { it.getBoolean("inCompanyDirectory") == true }
+                when {
+                    reverseSnap != null -> {
+                        if (assigned != reverseSnap.id) {
+                            workers.document(workerId).update("assignedVestId", reverseSnap.id)
+                        }
+                        Outcome.Success(w.copy(assignedVestId = reverseSnap.id))
+                    }
+                    assigned != null -> {
+                        workers.document(workerId).update("assignedVestId", null)
+                        Outcome.Success(w.copy(assignedVestId = null))
+                    }
+                    else -> Outcome.Success(w)
+                }
             }
         } else {
             Outcome.Failure(AppError.NotFound())
@@ -182,6 +223,7 @@ class WorkerRepositoryImpl @Inject constructor(
         workers.document(worker.workerId).update(
             mapOf(
                 "firstName" to worker.firstName,
+                "middleName" to worker.middleName,
                 "lastName" to worker.lastName,
                 "phone" to Validators.formatPhoneWithCountryCode(worker.phone),
                 "birthday" to worker.birthday,
@@ -219,6 +261,30 @@ class WorkerRepositoryImpl @Inject constructor(
         Outcome.Failure(e.toAppError())
     }
 
+    override suspend fun deleteWorker(workerId: String): Outcome<Unit> = try {
+        val snap = runCatching { workers.document(workerId).get().await() }.getOrNull()
+        val assignedVest = snap?.getString("assignedVestId")?.takeIf { it.isNotBlank() }
+        if (assignedVest != null) {
+            runCatching {
+                vests.document(assignedVest).update(
+                    mapOf(
+                        "assignedWorkerId" to null,
+                        "status" to "AVAILABLE",
+                        "openAssignmentId" to null,
+                    ),
+                ).await()
+            }
+            runCatching { database.getReference("vestsLive/$assignedVest/assignedWorkerId").removeValue() }
+            runCatching { database.getReference("vestToWorker/$assignedVest").removeValue() }
+        }
+        runCatching { database.getReference("workerToVest/$workerId").removeValue() }
+        runCatching { database.getReference(FirebasePaths.liveReading(workerId)).removeValue() }
+        workers.document(workerId).delete().await()
+        Outcome.Success(Unit)
+    } catch (e: Exception) {
+        Outcome.Failure(e.toAppError())
+    }
+
     override suspend fun uploadPhoto(workerId: String, bytes: ByteArray): Outcome<String> = try {
         val ref = storage.reference.child(FirebasePaths.workerPhoto(workerId))
         ref.putBytes(bytes).await()
@@ -231,6 +297,7 @@ class WorkerRepositoryImpl @Inject constructor(
 
     private fun Worker.toMap() = mapOf(
         "firstName" to firstName,
+        "middleName" to middleName,
         "lastName" to lastName,
         "phone" to Validators.formatPhoneWithCountryCode(phone),
         "birthday" to birthday,
@@ -239,7 +306,9 @@ class WorkerRepositoryImpl @Inject constructor(
         "jobPosition" to jobPosition,
         "photoUrl" to photoUrl,
         "contractorId" to contractorId,
+        "organizationId" to organizationId,
         "siteId" to siteId,
+        "createdBy" to (createdBy ?: auth.currentUser?.uid),
         "assignedVestId" to assignedVestId,
         "currentStatus" to currentStatus.name,
         "active" to active,

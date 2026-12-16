@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import javax.inject.Inject
@@ -169,6 +170,7 @@ class SsoDashboardViewModel @Inject constructor(
                         flowOf(SsoDashboardState(loading = false, noSite = true, refreshing = isRefreshing))
                     } else {
                         val ids = workers.map { it.workerId }
+                        val idSet = ids.toSet()
                         combine(
                             monitoringRepository.observeReadings(ids),
                             thresholdsFlow,
@@ -176,7 +178,9 @@ class SsoDashboardViewModel @Inject constructor(
                             clock.ticker(),
                         ) { readings, thresholds, alertsOutcome, now ->
                             val engine = SafetyStatusEngine(thresholds)
+                            // Alert Data Isolation: only show alerts belonging to this SSO's workers
                             val alerts = (alertsOutcome as? Outcome.Success)?.data.orEmpty()
+                                .filter { it.workerId in idSet }
                             val live = workers.map { w ->
                                 val r = readings[w.workerId]
                                 val age = w.effectiveAge

@@ -61,7 +61,7 @@ class MonitoringService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        safetyWatcher.start(siteId)
+        safetyWatcher.start(authRepository.currentUserId(), siteId)
         return START_STICKY
     }
 

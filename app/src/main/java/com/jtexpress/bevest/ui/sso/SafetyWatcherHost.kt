@@ -21,9 +21,9 @@ class SafetyWatcherHost @Inject constructor(
 ) : ViewModel() {
     val fallPopup: StateFlow<FallPopupState?> = watcher.fallPopup
 
-    fun start(context: Context, siteId: String?) {
+    fun start(context: Context, ssoUid: String?, siteId: String?) {
         // Directly too, in case the service can't start on this device right now.
-        watcher.start(siteId)
+        watcher.start(ssoUid, siteId)
         if (!siteId.isNullOrBlank()) MonitoringService.start(context.applicationContext, siteId)
     }
     fun stop() = watcher.stop()

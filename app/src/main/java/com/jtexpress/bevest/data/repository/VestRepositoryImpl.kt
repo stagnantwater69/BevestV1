@@ -1,5 +1,6 @@
 package com.jtexpress.bevest.data.repository
 
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.firestore.FirebaseFirestore
@@ -31,12 +32,13 @@ import javax.inject.Singleton
 class VestRepositoryImpl @Inject constructor(
     private val firestore: FirebaseFirestore,
     private val database: FirebaseDatabase,
+    private val auth: FirebaseAuth,
 ) : VestRepository {
 
     private val vests get() = firestore.collection(FirebasePaths.VESTS)
     private val workers get() = firestore.collection(FirebasePaths.WORKERS)
     private val assignments get() = firestore.collection(FirebasePaths.VEST_ASSIGNMENTS)
-    private val ticker = flow { while (true) { emit(System.currentTimeMillis()); delay(10_000L) } }
+    private val ticker = flow { while (true) { emit(System.currentTimeMillis()); delay(2_000L) } }
 
     private data class LiveInfo(
         val online: Boolean,
@@ -91,8 +93,8 @@ class VestRepositoryImpl @Inject constructor(
                 ?: child.safeLong("timestamp")
                 ?: child.safeLong("lastSeen")
             val diff = if (lastSeen != null) now - lastSeen else Long.MAX_VALUE
-            val isRecent = lastSeen != null && diff <= 90_000L && diff >= -86_400_000L
-            val isLive = rawOnline && (isRecent || lastSeen == null || lastSeen <= 100_000_000_000L)
+            val isRecent = lastSeen != null && lastSeen > 100_000_000_000L && diff <= 12_000L && diff >= -86_400_000L
+            val isLive = rawOnline && isRecent
 
             val info = LiveInfo(
                 online = isLive,
@@ -245,8 +247,15 @@ class VestRepositoryImpl @Inject constructor(
             database.getReference("vestsLiveByMac").valueEventsOrNull(),
             ticker,
         ) { qs, rtSnap, readingsSnap, macRtSnap, _ ->
+            val currentUid = auth.currentUser?.uid
+            // SSO Data Isolation: only show vests paired/claimed by this SSO account
+            val docs = if (currentUid != null) {
+                qs.documents.filter { it.getString("addedBySsoUid") == currentUid }
+            } else {
+                qs.documents
+            }
             // Auto-publish MAC to Vest ID and Worker mapping for every claimed vest
-            qs.documents.forEach { doc ->
+            docs.forEach { doc ->
                 val vId = doc.id
                 val mac = doc.getString("cleanMac")
                     ?: doc.getString("macAddress")?.replace(Regex("[^A-Fa-f0-9]"), "")?.uppercase()
@@ -265,12 +274,12 @@ class VestRepositoryImpl @Inject constructor(
 
             val rtLoaded = rtSnap != null || readingsSnap != null || macRtSnap != null
             val liveMap = buildLiveMap(rtSnap, readingsSnap, macRtSnap)
-            val baseVests = qs.documents.map { it.toVest() }
-            val mapped = qs.documents.mapIndexed { idx, doc ->
+            val baseVests = docs.map { it.toVest() }
+            val mapped = docs.mapIndexed { idx, doc ->
                 val base = baseVests[idx]
                 val live = resolveLive(base, liveMap, baseVests.size, baseVests)
-                // Device is online if either RTDB or Firestore reports a fresh heartbeat within 45s
-                val liveOnline = (live?.online == true) || base.online
+                // Realtime Database is the authoritative source of truth for live online presence once loaded
+                val liveOnline = if (rtLoaded) (live?.online == true) else base.online
                 val effectiveStatus = when {
                     base.status == VestStatus.MAINTENANCE -> VestStatus.MAINTENANCE
                     liveOnline && !base.assignedWorkerId.isNullOrBlank() -> VestStatus.ACTIVE
@@ -328,7 +337,7 @@ class VestRepositoryImpl @Inject constructor(
                 val rtLoaded = rtSnap != null || readingsSnap != null || macRtSnap != null
                 val liveMap = buildLiveMap(rtSnap, readingsSnap, macRtSnap)
                 val live = resolveLive(base, liveMap, 1)
-                val liveOnline = (live?.online == true) || base.online
+                val liveOnline = if (rtLoaded) (live?.online == true) else base.online
                 val effectiveStatus = when {
                     base.status == VestStatus.MAINTENANCE -> VestStatus.MAINTENANCE
                     liveOnline && !base.assignedWorkerId.isNullOrBlank() -> VestStatus.ACTIVE
@@ -404,6 +413,7 @@ class VestRepositoryImpl @Inject constructor(
         claimedByEmail: String,
         companyId: String?,
         siteId: String?,
+        organizationId: String?,
     ): Outcome<Unit> = try {
         val snap = vests.document(vestId).get().await()
         if (!snap.exists()) {
@@ -430,6 +440,7 @@ class VestRepositoryImpl @Inject constructor(
                             "inCompanyDirectory" to true,
                             "status" to (snap.getString("status") ?: VestStatus.AVAILABLE.name),
                             "companyId" to companyId,
+                            "organizationId" to organizationId,
                             "siteId" to siteId,
                             "addedBySsoUid" to claimedByUid,
                             "addedBySsoName" to claimedByName,

@@ -12,11 +12,13 @@ import com.jtexpress.bevest.utils.Outcome
 import com.jtexpress.bevest.utils.ServerClock
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import javax.inject.Inject
@@ -45,7 +47,9 @@ class LiveMapViewModel @Inject constructor(
     private val siteId = MutableStateFlow<String?>(null)
 
     fun start(site: String?) {
-        siteId.value = site
+        if (siteId.value != site) {
+            siteId.value = site
+        }
     }
 
     val state: StateFlow<LiveMapState> = siteId.flatMapLatest { site ->
@@ -57,6 +61,7 @@ class LiveMapViewModel @Inject constructor(
                     if (site.isNullOrBlank() && workers.isEmpty()) {
                         return@flatMapLatest flowOf(LiveMapState(loading = false, noSite = true))
                     }
+                    val myWorkerIds = workers.map { it.workerId }.toSet()
                     combine(
                         monitoringRepository.observeReadings(workers.map { it.workerId }),
                         settingsRepository.observeThresholds(),
@@ -65,6 +70,7 @@ class LiveMapViewModel @Inject constructor(
                     ) { readings, thresholds, alertsOutcome, now ->
                         val engine = SafetyStatusEngine(thresholds)
                         val alerts = (alertsOutcome as? Outcome.Success)?.data.orEmpty()
+                            .filter { it.workerId in myWorkerIds }
                         LiveMapState(
                             loading = false,
                             markers = workers.map { w ->

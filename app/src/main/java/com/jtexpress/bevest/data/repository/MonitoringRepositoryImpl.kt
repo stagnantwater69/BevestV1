@@ -130,9 +130,10 @@ class MonitoringRepositoryImpl @Inject constructor(
 
         val minuteBucket = ts / 60_000L
         val minuteEpochMs = minuteBucket * 60_000L
+        val validHr = reading.heartRate?.takeIf { it > 0 }
         val entry = VitalLogEntry(
             timestamp = minuteEpochMs,
-            heartRate = reading.heartRate,
+            heartRate = validHr,
             temperature = reading.temperature,
         )
 
@@ -149,7 +150,7 @@ class MonitoringRepositoryImpl @Inject constructor(
             val payload = mapOf(
                 "vestId" to reading.vestId,
                 "workerId" to workerId,
-                "heartRate" to reading.heartRate,
+                "heartRate" to validHr,
                 "temperature" to reading.temperature,
                 "timestamp" to minuteEpochMs,
             )
@@ -365,7 +366,7 @@ class MonitoringRepositoryImpl @Inject constructor(
         val now = System.currentTimeMillis()
         val waitStart = waitingStartedAt[workerId]
         val clearTs = lastClearedAt[workerId] ?: 0L
-        val recentlyCleared = (now - clearTs) < 4_500L
+        val recentlyCleared = (now - clearTs) < 12_000L
 
         if (candidates.isEmpty()) {
             if (overrideState != null && overrideState != SafetyResponseState.NONE) {
@@ -489,15 +490,42 @@ class MonitoringRepositoryImpl @Inject constructor(
         }
 
         val bestTimestamp = candidates.maxOfOrNull { it.timestamp } ?: rawBest.timestamp
-        val bestGps = candidates
-            .filter { it.latitude != null && it.longitude != null }
+        val locatedCandidates = candidates.filter {
+            it.latitude != null && it.longitude != null &&
+                !it.locationSource.equals("NETWORK", ignoreCase = true)
+        }
+        val freshestActiveFix = locatedCandidates
+            .filter {
+                it.gpsFixed ||
+                    it.locationSource.equals("GPS", ignoreCase = true) ||
+                    it.locationSource.equals("WIFI", ignoreCase = true)
+            }
             .maxByOrNull { it.timestamp }
+        val freshestGps = locatedCandidates
+            .filter { it.gpsFixed || it.locationSource.equals("GPS", ignoreCase = true) }
+            .maxByOrNull { it.timestamp }
+        val freshestAny = locatedCandidates.maxByOrNull { it.timestamp }
+        val bestLocation = when {
+            freshestGps != null && freshestActiveFix != null &&
+                (freshestActiveFix.timestamp - freshestGps.timestamp) <= 20_000L -> freshestGps
+            freshestActiveFix != null -> freshestActiveFix
+            else -> freshestAny
+        }
         val resolvedReading = rawBest.copy(
             vestId = assignedVestId ?: rawBest.vestId.takeIf { it.isNotBlank() } ?: activeVestByWorker[workerId].orEmpty(),
-            latitude = rawBest.latitude ?: bestGps?.latitude,
-            longitude = rawBest.longitude ?: bestGps?.longitude,
+            latitude = bestLocation?.latitude,
+            longitude = bestLocation?.longitude,
+            gpsFixed = bestLocation?.gpsFixed ?: false,
+            locationSource = bestLocation?.locationSource,
+            locationAccuracyM = bestLocation?.locationAccuracyM,
             fallDetected = anyFall,
-            motionState = if (anyFall) MotionState.FALL_DETECTED else rawBest.motionState,
+            motionState = if (anyFall) {
+                MotionState.FALL_DETECTED
+            } else if (rawBest.motionState == MotionState.FALL_DETECTED) {
+                MotionState.STATIONARY
+            } else {
+                rawBest.motionState
+            },
             safetyResponse = effectiveResponse,
             timestamp = if (bestTimestamp > 0L) bestTimestamp else now,
         )
@@ -757,7 +785,7 @@ class MonitoringRepositoryImpl @Inject constructor(
 
         // 1. Update /liveReadings/{workerId}
         runCatching {
-            database.getReference(FirebasePaths.liveReading(workerId)).updateChildren(updates)
+            database.getReference(FirebasePaths.liveReading(workerId)).updateChildren(updates).await()
         }
 
         // 2. Discover all vestIds and MAC addresses associated with this worker (including
@@ -854,19 +882,13 @@ class MonitoringRepositoryImpl @Inject constructor(
 
             for (vId in targetVestIds) {
                 if (!vId.startsWith("VEST-", ignoreCase = true)) continue
-                database.getReference("vestsLive/$vId/safetyResponse").setValue(state.name)
-                database.getReference("liveReadingsByVest/$vId").updateChildren(updates)
-                if (clearFall) {
-                    database.getReference("vestsLive/$vId/fallDetected").setValue(false)
-                }
+                runCatching { database.getReference("vestsLive/$vId").updateChildren(updates).await() }
+                runCatching { database.getReference("liveReadingsByVest/$vId").updateChildren(updates).await() }
             }
 
             for (mac in targetMacs) {
-                database.getReference("vestsLiveByMac/$mac/safetyResponse").setValue(state.name)
-                database.getReference("liveReadingsByMac/$mac").updateChildren(updates)
-                if (clearFall) {
-                    database.getReference("vestsLiveByMac/$mac/fallDetected").setValue(false)
-                }
+                runCatching { database.getReference("vestsLiveByMac/$mac").updateChildren(updates).await() }
+                runCatching { database.getReference("liveReadingsByMac/$mac").updateChildren(updates).await() }
             }
         }
     }

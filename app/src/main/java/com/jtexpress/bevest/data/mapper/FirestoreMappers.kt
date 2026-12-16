@@ -41,11 +41,14 @@ private fun DocumentSnapshot.millis(key: String): Long? = when (val v = get(key)
 fun DocumentSnapshot.toUser(): User = User(
     uid = id,
     firstName = str("firstName"),
+    middleName = str("middleName"),
     lastName = str("lastName"),
+    suffix = str("suffix"),
     email = str("email"),
     phone = Validators.formatPhoneWithCountryCode(str("phone")),
     role = UserRole.fromRaw(strOrNull("role")),
     contractorId = strOrNull("contractorId"),
+    organizationId = strOrNull("organizationId")?.takeIf { it.isNotBlank() },
     siteId = strOrNull("siteId"),
     active = bool("active", true),
     subscription = (get("subscription") as? Map<*, *>)?.toSubscription(millis("createdAt")),
@@ -96,6 +99,7 @@ fun DocumentSnapshot.toWorker(): Worker {
     return Worker(
         workerId = id,
         firstName = str("firstName"),
+        middleName = str("middleName"),
         lastName = str("lastName"),
         phone = Validators.formatPhoneWithCountryCode(str("phone")),
         birthday = bday,
@@ -104,7 +108,9 @@ fun DocumentSnapshot.toWorker(): Worker {
         jobPosition = strOrNull("jobPosition")?.takeIf { it.isNotBlank() },
         photoUrl = strOrNull("photoUrl"),
         contractorId = strOrNull("contractorId"),
+        organizationId = strOrNull("organizationId")?.takeIf { it.isNotBlank() },
         siteId = strOrNull("siteId"),
+        createdBy = strOrNull("createdBy")?.takeIf { it.isNotBlank() },
         assignedVestId = strOrNull("assignedVestId"),
         currentStatus = SafetyStatus.fromRaw(strOrNull("currentStatus")),
         active = bool("active", true),
@@ -114,9 +120,9 @@ fun DocumentSnapshot.toWorker(): Worker {
 fun DocumentSnapshot.toVest(): Vest {
     val rawOnline = bool("online")
     val lastSeen = millis("lastSeen")
-    // Freshness check: must have communicated within the last 45 seconds to be considered active online
+    // Freshness check: must have communicated within the last 12 seconds to be considered active online
     val diff = if (lastSeen != null) System.currentTimeMillis() - lastSeen else Long.MAX_VALUE
-    val isRecentlySeen = lastSeen != null && (lastSeen > 100_000_000_000L) && diff <= 45_000L && diff >= -120_000L
+    val isRecentlySeen = lastSeen != null && (lastSeen > 100_000_000_000L) && diff <= 12_000L && diff >= -120_000L
     val isOnline = rawOnline && isRecentlySeen
     val rawStatus = VestStatus.fromRaw(strOrNull("status"))
     val assignedWorker = strOrNull("assignedWorkerId")?.takeIf { it.isNotBlank() }
@@ -138,7 +144,9 @@ fun DocumentSnapshot.toVest(): Vest {
         lastSeen = lastSeen ?: 0L,
         inCompanyDirectory = inDir,
         companyId = strOrNull("companyId"),
+        organizationId = strOrNull("organizationId")?.takeIf { it.isNotBlank() },
         siteId = strOrNull("siteId"),
+        addedBySsoUid = strOrNull("addedBySsoUid")?.takeIf { it.isNotBlank() },
         macAddress = strOrNull("macAddress"),
         serialNumber = strOrNull("serialNumber") ?: strOrNull("esp32Serial"),
         wifiSsid = strOrNull("wifiSsid"),

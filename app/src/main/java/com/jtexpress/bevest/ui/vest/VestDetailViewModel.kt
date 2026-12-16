@@ -6,7 +6,10 @@ import androidx.lifecycle.viewModelScope
 import com.jtexpress.bevest.data.ble.BleConnectionState
 import com.jtexpress.bevest.data.ble.BleProvisioner
 import com.jtexpress.bevest.data.ble.DiscoveredBleVest
+import com.jtexpress.bevest.data.wifi.NearbyWifiNetwork
+import com.jtexpress.bevest.data.wifi.NearbyWifiScanner
 import com.jtexpress.bevest.domain.model.User
+import com.jtexpress.bevest.domain.model.UserRole
 import com.jtexpress.bevest.domain.model.Vest
 import com.jtexpress.bevest.domain.model.VestAssignment
 import com.jtexpress.bevest.domain.model.VestStatus
@@ -23,6 +26,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
@@ -44,6 +48,14 @@ data class WifiReprovisionUiState(
     val connectedBle: DiscoveredBleVest? = null,
     val bleConnectionState: BleConnectionState = BleConnectionState.DISCONNECTED,
     val bleStatusMsg: String? = null,
+    val scanningWifi: Boolean = false,
+    val nearbyWifis: List<NearbyWifiNetwork> = emptyList(),
+    val wifiScanMsg: String? = null,
+)
+
+data class ReassignedVestNotice(
+    val vestId: String,
+    val workerName: String,
 )
 
 data class VestDetailState(
@@ -64,6 +76,7 @@ class VestDetailViewModel @Inject constructor(
     private val vestRepository: VestRepository,
     private val workerRepository: WorkerRepository,
     private val bleProvisioner: BleProvisioner,
+    private val wifiScanner: NearbyWifiScanner,
     private val authRepository: AuthRepository,
     private val userRepository: UserRepository,
 ) : ViewModel() {
@@ -71,8 +84,10 @@ class VestDetailViewModel @Inject constructor(
     private val vestId: String = savedStateHandle.get<String>("vestId").orEmpty()
     private val message = MutableStateFlow<String?>(null)
     private val assigningWorker = MutableStateFlow(false)
+    private val _reassignedNotice = MutableStateFlow<ReassignedVestNotice?>(null)
+    val reassignedNotice: StateFlow<ReassignedVestNotice?> = _reassignedNotice.asStateFlow()
     private val wifiInputs = MutableStateFlow(WifiReprovisionUiState())
-    private val scopeFilter = MutableStateFlow<Pair<String?, String?>?>(null) // contractorId to siteId
+    private val scopeFilter = MutableStateFlow<Triple<UserRole, String?, String?>?>(null) // role, contractorId, siteId
 
     init {
         val uid = authRepository.currentUserId()
@@ -81,7 +96,7 @@ class VestDetailViewModel @Inject constructor(
                 when (val u = userRepository.getUser(uid)) {
                     is Outcome.Success -> {
                         if (scopeFilter.value == null) {
-                            scopeFilter.value = (u.data.contractorId to u.data.siteId)
+                            scopeFilter.value = Triple(u.data.role, u.data.contractorId, u.data.siteId)
                         }
                     }
                     else -> {}
@@ -91,14 +106,19 @@ class VestDetailViewModel @Inject constructor(
     }
 
     fun bind(user: User) {
-        scopeFilter.value = (user.contractorId to user.siteId)
+        scopeFilter.value = Triple(user.role, user.contractorId, user.siteId)
     }
 
     val isBluetoothEnabled: Boolean get() = bleProvisioner.isBluetoothEnabled
     val isLocationEnabled: Boolean get() = bleProvisioner.isLocationEnabled
     val hasBlePermissions: Boolean get() = bleProvisioner.hasPermissions()
 
-    private val wifiAndBleFlow = combine(wifiInputs, bleProvisioner.state, assigningWorker) { wifiLocal, bleState, isAssigning ->
+    private val wifiAndBleFlow = combine(
+        wifiInputs,
+        bleProvisioner.state,
+        wifiScanner.state,
+        assigningWorker,
+    ) { wifiLocal, bleState, wifiScanState, isAssigning ->
         val bleError = if (bleState.connectionState == BleConnectionState.FAILED) bleState.statusMessage else null
         val bleSsidErr = if (bleState.connectionState == BleConnectionState.FAILED && bleState.errorCode == "WIFI_NOT_FOUND") {
             "Wi-Fi network not found (check 2.4 GHz SSID)"
@@ -113,6 +133,9 @@ class VestDetailViewModel @Inject constructor(
             connectedBle = bleState.connectedVest,
             bleConnectionState = bleState.connectionState,
             bleStatusMsg = bleState.statusMessage,
+            scanningWifi = wifiScanState.scanning,
+            nearbyWifis = wifiScanState.networks,
+            wifiScanMsg = wifiScanState.statusMessage,
             ssidError = wifiLocal.ssidError ?: bleSsidErr,
             passError = wifiLocal.passError ?: blePassErr,
             errorMsg = wifiLocal.errorMsg ?: bleError,
@@ -123,11 +146,12 @@ class VestDetailViewModel @Inject constructor(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     private val workersFlow: Flow<Outcome<List<Worker>>> = combine(scopeFilter, vestFlow) { filter, vestOutcome ->
-        val userContractor = filter?.first
-        val userSite = filter?.second
+        val role = filter?.first
+        val userContractor = filter?.second
+        val userSite = filter?.third
         val vest = (vestOutcome as? Outcome.Success)?.data
         val effectiveSite = userSite ?: vest?.siteId
-        val effectiveContractor = userContractor ?: vest?.companyId
+        val effectiveContractor = if (role == UserRole.SSO) null else (userContractor ?: vest?.companyId)
         effectiveContractor to effectiveSite
     }.distinctUntilChanged().flatMapLatest { (cid, sid) ->
         workerRepository.observeWorkers(contractorId = cid, siteId = sid)
@@ -186,13 +210,28 @@ class VestDetailViewModel @Inject constructor(
         }
     }
 
+    fun dismissReassignedNotice() {
+        _reassignedNotice.value = null
+    }
+
     fun assignToWorker(workerId: String, byUserId: String) {
         viewModelScope.launch {
+            val wasReassignment = !state.value.vest?.assignedWorkerId.isNullOrBlank()
             assigningWorker.value = true
             when (val r = vestRepository.assignVest(vestId, workerId, byUserId)) {
                 is Outcome.Success -> {
+                    val worker = state.value.activeWorkers.firstOrNull { it.workerId == workerId }
+                    val workerDisplayName = worker?.fullName?.trim()?.takeIf { it.isNotBlank() }
+                        ?: state.value.workerNameById[workerId]
+                        ?: workerId
                     val workerLabel = state.value.workerNameById[workerId] ?: workerId
                     message.value = "Vest assigned to $workerLabel."
+                    if (wasReassignment) {
+                        _reassignedNotice.value = ReassignedVestNotice(
+                            vestId = vestId,
+                            workerName = workerDisplayName,
+                        )
+                    }
                 }
                 is Outcome.Failure -> {
                     message.value = r.error.message
@@ -223,10 +262,17 @@ class VestDetailViewModel @Inject constructor(
         wifiInputs.update {
             WifiReprovisionUiState(ssid = currentSsid.orEmpty())
         }
+        if (wifiScanner.hasLocationPermission()) {
+            wifiScanner.scan()
+        }
+    }
+
+    fun scanNearbyWifi() {
+        wifiScanner.scan()
     }
 
     /**
-     * Remotely instruct an Online vest to enter BLE Pairing Mode, then start BLE scanning.
+     * Remotely instruct an Online vest to cleanly reboot into BLE Pairing Mode, then start BLE scanning.
      */
     fun triggerRemoteBleModeAndScan() {
         viewModelScope.launch {
@@ -239,7 +285,7 @@ class VestDetailViewModel @Inject constructor(
                 )
             }
             vestRepository.triggerVestBleModeRemotely(vestId)
-            delay(2000)
+            delay(3_500L)
             startBleScan()
         }
     }
@@ -290,6 +336,7 @@ class VestDetailViewModel @Inject constructor(
     }
 
     fun disconnectBle() {
+        wifiScanner.stop()
         bleProvisioner.stopScan()
         bleProvisioner.disconnect()
     }
