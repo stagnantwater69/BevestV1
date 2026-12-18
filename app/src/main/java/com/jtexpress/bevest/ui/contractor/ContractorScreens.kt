@@ -61,6 +61,7 @@ import com.jtexpress.bevest.ui.common.FilterRow
 import com.jtexpress.bevest.ui.common.FormField
 import com.jtexpress.bevest.ui.common.FormSection
 import com.jtexpress.bevest.ui.common.ListSkeleton
+import com.jtexpress.bevest.ui.common.OsmMapView
 import com.jtexpress.bevest.ui.common.PrimaryButton
 import com.jtexpress.bevest.ui.common.ProfileAction
 import com.jtexpress.bevest.ui.common.SearchBar
@@ -159,6 +160,34 @@ fun ContractorDashboardScreen(
                 )
                 BevestCard {
                     IncidentTrendChart(incidents = state.incidents)
+                }
+
+                // ---- Live map ----
+                SectionHeader(
+                    title = "Live site GPS map",
+                    supporting = if (state.mapPins.isNotEmpty()) {
+                        "${state.mapPins.size} worker${if (state.mapPins.size == 1) "" else "s"} " +
+                            "reporting a position across your sites"
+                    } else {
+                        "Workers appear here once their vest has a GPS fix"
+                    },
+                )
+                if (state.mapPins.isNotEmpty()) {
+                    BevestCard(contentPadding = PaddingValues(0.dp)) {
+                        OsmMapView(
+                            pins = state.mapPins,
+                            modifier = Modifier.fillMaxWidth().height(320.dp),
+                            initialZoom = 16.0,
+                            followSinglePin = false,
+                        )
+                    }
+                } else {
+                    Text(
+                        "No GPS positions reported yet. Once a worker's vest gets a satellite " +
+                            "fix outdoors, their pin appears on the map.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
 
                 Spacer(Modifier.height(Spacing.lg))
@@ -416,14 +445,36 @@ fun AddSsoScreen(
                 )
             }
 
-            FormSection(title = "Access") {
-                FormField(
-                    state.siteId,
-                    { viewModel.update("siteId", it) },
-                    "Assigned site ID",
-                    error = state.errors["siteId"],
-                    helper = "Optional — a site can be assigned later",
+            FormSection(title = "Assigned site") {
+                SiteDropdown(
+                    sites = state.sites,
+                    selectedId = state.siteId,
+                    onPick = { viewModel.update("siteId", it) },
+                    allowCreate = true,
                 )
+                if (state.creatingSite) {
+                    FormField(
+                        state.newSiteName,
+                        { viewModel.update("newSiteName", it) },
+                        "New site name",
+                        error = state.errors["newSiteName"],
+                        required = true,
+                    )
+                    FormField(
+                        state.newSiteAddress,
+                        { viewModel.update("newSiteAddress", it) },
+                        "New site address (Optional)",
+                    )
+                } else {
+                    Text(
+                        "Optional — you can assign a site later. Manage sites from the Sites tab.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            FormSection(title = "Access") {
                 FormField(
                     state.tempPassword,
                     { viewModel.update("tempPassword", it) },

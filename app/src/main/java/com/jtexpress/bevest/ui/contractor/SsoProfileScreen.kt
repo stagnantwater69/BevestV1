@@ -39,6 +39,8 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jtexpress.bevest.ui.common.BevestCard
 import com.jtexpress.bevest.ui.common.BevestScaffold
+import com.jtexpress.bevest.ui.common.ConfirmationDialog
+import com.jtexpress.bevest.ui.common.DangerButton
 import com.jtexpress.bevest.ui.common.EmptyState
 import com.jtexpress.bevest.ui.common.ErrorNote
 import com.jtexpress.bevest.ui.common.ErrorState
@@ -72,6 +74,26 @@ fun SsoProfileScreen(
     val state = viewModel.state.collectAsStateWithLifecycle().value
     val sso = state.sso
     val edit = state.edit
+    var confirmDelete by remember { mutableStateOf(false) }
+    LaunchedEffect(state.deleted) { if (state.deleted) onBack() }
+
+    if (confirmDelete && sso != null) {
+        val workers = state.siteWorkers.size
+        ConfirmationDialog(
+            title = "Delete this officer?",
+            message = "Permanently delete ${sso.fullName.ifBlank { sso.email }} and the workers they look after" +
+                (if (workers > 0) " (about $workers at ${state.siteName(sso.siteId)})" else "") +
+                ". Their workers' vests are freed for pairing again.\n\n" +
+                "To only stop their access and keep the records, use Disable on the officer list instead. " +
+                "This can't be undone.",
+            confirmLabel = "Delete",
+            onConfirm = {
+                confirmDelete = false
+                viewModel.deleteSso()
+            },
+            onDismiss = { confirmDelete = false },
+        )
+    }
 
     BevestScaffold(
         title = if (edit != null) "Edit officer" else (sso?.formalFullName?.ifBlank { null } ?: sso?.email ?: "Officer profile"),
@@ -146,6 +168,12 @@ fun SsoProfileScreen(
                     onClick = viewModel::startEdit,
                     icon = BevestIcons.Officer,
                 )
+                DangerButton(
+                    text = "Delete officer and their workers",
+                    onClick = { confirmDelete = true },
+                    loading = state.deleting,
+                )
+                state.deleteError?.let { ErrorNote(it) }
 
                 val workers = state.siteWorkers
                 SectionHeader(
@@ -257,17 +285,12 @@ private fun SsoEditForm(
         }
 
         FormSection(title = "Assigned site") {
-            SitePicker(form = form, state = state, onPick = viewModel::pickSite)
-            if (form.customSite) {
-                FormField(
-                    form.siteId,
-                    { viewModel.update("siteId", it) },
-                    "Custom site ID",
-                    error = form.errors["siteId"],
-                    imeAction = ImeAction.Done,
-                    onImeAction = viewModel::save,
-                )
-            }
+            SiteDropdown(
+                sites = state.siteOptions,
+                selectedId = form.siteId,
+                onPick = viewModel::pickSite,
+                error = form.errors["siteId"],
+            )
             Text(
                 "Moving the officer to another site changes which workers they monitor.",
                 style = MaterialTheme.typography.bodySmall,
@@ -285,52 +308,5 @@ private fun SsoEditForm(
         )
         SecondaryButton(text = "Cancel", onClick = viewModel::cancelEdit)
         Spacer(Modifier.height(Spacing.lg))
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SitePicker(
-    form: SsoEditForm,
-    state: SsoProfileState,
-    onPick: (String?) -> Unit,
-) {
-    var expanded by remember { mutableStateOf(false) }
-    val selectedLabel = when {
-        form.customSite -> "Custom site ID…"
-        form.siteId.isBlank() -> "No site assigned"
-        else -> state.siteName(form.siteId)
-    }
-
-    ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
-        OutlinedTextField(
-            value = selectedLabel,
-            onValueChange = {},
-            readOnly = true,
-            label = { Text("Site") },
-            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
-            shape = BevestShapes.control,
-            modifier = Modifier
-                .menuAnchor()
-                .fillMaxWidth(),
-        )
-        ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            DropdownMenuItem(
-                text = { Text("No site assigned") },
-                onClick = { onPick(""); expanded = false },
-            )
-            state.siteOptions.forEach { site ->
-                DropdownMenuItem(
-                    text = {
-                        Text(site.name + if (site.location.isNotBlank()) " — ${site.location}" else "")
-                    },
-                    onClick = { onPick(site.projectId); expanded = false },
-                )
-            }
-            DropdownMenuItem(
-                text = { Text("+ Enter custom site ID…") },
-                onClick = { onPick(null); expanded = false },
-            )
-        }
     }
 }

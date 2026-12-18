@@ -135,6 +135,57 @@ class VestRepositoryImpl @Inject constructor(
         }
     }
 
+    override suspend fun deleteVest(vestId: String): Outcome<Unit> = try {
+        val vest = vests.document(vestId).get().await()
+        val workerIds = mutableSetOf<String>()
+        vest.getString("assignedWorkerId")?.takeIf { it.isNotBlank() }?.let { workerIds += it }
+        runCatching {
+            workers.whereEqualTo("assignedVestId", vestId).get().await().documents.forEach { workerIds += it.id }
+        }
+        runCatching {
+            val history = assignments.whereEqualTo("vestId", vestId).get().await().documents
+            history.forEach { a -> a.getString("workerId")?.takeIf { it.isNotBlank() }?.let { workerIds += it } }
+            history.forEach { runCatching { it.reference.delete().await() } }
+        }
+        for (workerId in workerIds) {
+            runCatching {
+                val w = workers.document(workerId).get().await()
+                val current = w.getString("assignedVestId")
+                if (w.exists() && (current.isNullOrBlank() || current == vestId)) {
+                    w.reference.update("assignedVestId", null).await()
+                }
+            }
+            runCatching { database.getReference("workerToVest/$workerId").removeValue().await() }
+            runCatching { database.getReference("liveReadings/$workerId").removeValue().await() }
+        }
+        runCatching { database.getReference("vestsLive/$vestId").removeValue().await() }
+        runCatching { database.getReference("liveReadingsByVest/$vestId").removeValue().await() }
+        runCatching { database.getReference("vestToWorker/$vestId").removeValue().await() }
+        val mac = (vest.getString("cleanMac") ?: vest.getString("macAddress"))
+            ?.replace(Regex("[^A-Fa-f0-9]"), "")?.uppercase().orEmpty()
+        if (mac.length == 12) {
+            val base = mac.toLongOrNull(16)
+            val variants = buildSet {
+                add(mac)
+                if (base != null) {
+                    for (delta in -2L..2L) {
+                        val v = (base + delta).toString(16).uppercase().padStart(12, '0')
+                        if (v.length == 12) add(v)
+                    }
+                }
+            }
+            for (m in variants) {
+                runCatching { database.getReference("macToVest/$m").removeValue().await() }
+                runCatching { database.getReference("vestsLiveByMac/$m").removeValue().await() }
+                runCatching { database.getReference("liveReadingsByMac/$m").removeValue().await() }
+            }
+        }
+        vests.document(vestId).delete().await()
+        Outcome.Success(Unit)
+    } catch (e: Exception) {
+        Outcome.Failure(e.toAppError())
+    }
+
     private fun publishMacToVestVariants(cleanMac: String?, vestId: String) {
         val norm = cleanMac?.replace(Regex("[^A-Fa-f0-9]"), "")?.uppercase().orEmpty()
         if (norm.isBlank()) return

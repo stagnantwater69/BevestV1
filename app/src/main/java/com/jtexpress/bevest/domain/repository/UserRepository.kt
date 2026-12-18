@@ -35,6 +35,23 @@ interface UserRepository {
         siteId: String?,
     ): Outcome<Unit>
 
+    /** An admin editing an account's name and phone. The sign-in email is not changed. */
+    suspend fun updateUserDetails(
+        uid: String,
+        firstName: String,
+        middleName: String,
+        lastName: String,
+        suffix: String,
+        phone: String,
+    ): Outcome<Unit>
+
+    /**
+     * A contractor removing one of their officers for good: deletes the officer's
+     * profile and the workers they look after, and frees those workers' vests.
+     * Returns how many workers were removed.
+     */
+    suspend fun deleteSsoWithWorkers(contractorId: String, ssoUid: String): Outcome<Int>
+
     /** A contractor choosing or changing their own plan. */
     suspend fun updateSubscription(uid: String, subscription: com.jtexpress.bevest.domain.model.Subscription): Outcome<Unit>
 

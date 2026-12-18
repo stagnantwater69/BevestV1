@@ -211,8 +211,13 @@ data class ProjectSite(
     val projectId: String = "",
     val contractorId: String = "",
     val name: String = "",
+    /** The site's address; the web saves it as both `address` and `location`. */
     val location: String = "",
     val active: Boolean = true,
+    /** yyyy-MM-dd, or null when not set. */
+    val startDate: String? = null,
+    val durationMonths: Int? = null,
+    val organizationId: String? = null,
 )
 
 /** A site's working day, opened by the start-of-shift check. One per site per date. */

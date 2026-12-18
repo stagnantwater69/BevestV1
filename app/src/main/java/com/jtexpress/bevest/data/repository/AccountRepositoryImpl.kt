@@ -33,7 +33,18 @@ class AccountRepositoryImpl @Inject constructor(
         role: UserRole,
         contractorId: String?,
         siteId: String?,
+        organizationFromUid: String?,
     ): Outcome<String> {
+        // Read before creating anything, so a failure here leaves nothing half-made.
+        val parent = organizationFromUid?.let { uid ->
+            runCatching { firestore.collection(FirebasePaths.USERS).document(uid).get().await() }.getOrNull()
+        }
+        val organizationId = parent?.getString("organizationId")?.takeIf { it.isNotBlank() }
+        val organizationName = (
+            parent?.getString("organizationName")
+                ?: parent?.getString("companyName")
+                ?: parent?.getString("company")
+            )?.takeIf { it.isNotBlank() }
         val name = "account-creator"
         val primary = FirebaseApp.getInstance()
         val options: FirebaseOptions = primary.options
@@ -62,6 +73,13 @@ class AccountRepositoryImpl @Inject constructor(
                     "role" to role.name,
                     "contractorId" to resolvedContractorId,
                     "siteId" to siteId,
+                    "organizationId" to organizationId,
+                    "organizationName" to organizationName,
+                    "company" to organizationName,
+                    "companyName" to organizationName,
+                    "createdByUid" to organizationFromUid,
+                    "status" to "Active",
+                    "createdAt" to java.util.Date(),
                     "active" to true,
                     // The temporary password was seen by whoever created the account.
                     "mustChangePassword" to true,

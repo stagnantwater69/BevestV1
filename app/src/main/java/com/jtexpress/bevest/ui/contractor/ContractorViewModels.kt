@@ -11,11 +11,15 @@ import com.jtexpress.bevest.domain.model.UserRole
 import com.jtexpress.bevest.domain.model.Worker
 import com.jtexpress.bevest.domain.repository.AccountRepository
 import com.jtexpress.bevest.domain.repository.AlertRepository
+import com.jtexpress.bevest.domain.repository.MonitoringRepository
 import com.jtexpress.bevest.domain.repository.MonthlyReport
 import com.jtexpress.bevest.domain.repository.ProjectRepository
 import com.jtexpress.bevest.domain.repository.ReportRepository
+import com.jtexpress.bevest.domain.repository.SiteDetails
+import com.jtexpress.bevest.domain.repository.SystemRepository
 import com.jtexpress.bevest.domain.repository.UserRepository
 import com.jtexpress.bevest.domain.repository.WorkerRepository
+import com.jtexpress.bevest.ui.common.OsmPin
 import com.jtexpress.bevest.utils.Outcome
 import com.jtexpress.bevest.utils.TempPassword
 import com.jtexpress.bevest.utils.Validators
@@ -46,6 +50,8 @@ data class ContractorDashboardState(
     val trends: List<MonthlyReport> = emptyList(),
     /** Raw incidents behind the trend chart, which re-buckets them by month or by day. */
     val incidents: List<Incident> = emptyList(),
+    /** Workers on any of the contractor's sites whose vest reports a GPS position. */
+    val mapPins: List<OsmPin> = emptyList(),
 ) {
     /** The month the safety score belongs to — the tile opens that month's report. */
     val currentMonthKey: String? get() = trends.lastOrNull()?.monthKey
@@ -57,6 +63,8 @@ class ContractorDashboardViewModel @Inject constructor(
     private val userRepository: UserRepository,
     private val alertRepository: AlertRepository,
     private val reportRepository: ReportRepository,
+    private val workerRepository: WorkerRepository,
+    private val monitoringRepository: MonitoringRepository,
 ) : ViewModel() {
 
     private val contractorId = MutableStateFlow<String?>(null)
@@ -72,13 +80,41 @@ class ContractorDashboardViewModel @Inject constructor(
         }
     }
 
+    /** Live positions, as on the web dashboard's "Live site GPS map". */
+    private val pins = contractorId.flatMapLatest { id ->
+        if (id == null) return@flatMapLatest flowOf(emptyList())
+        workerRepository.observeWorkers(contractorId = id, siteId = null).flatMapLatest { outcome ->
+            val workers = (outcome as? Outcome.Success)?.data.orEmpty().filter { it.active }
+            if (workers.isEmpty()) return@flatMapLatest flowOf(emptyList())
+            monitoringRepository.observeReadings(workers.map { it.workerId }).map { readings ->
+                workers.mapNotNull { w ->
+                    val r = readings[w.workerId] ?: return@mapNotNull null
+                    val lat = r.latitude ?: return@mapNotNull null
+                    val lng = r.longitude ?: return@mapNotNull null
+                    if (lat == 0.0 && lng == 0.0) return@mapNotNull null
+                    OsmPin(
+                        id = w.workerId,
+                        latitude = lat,
+                        longitude = lng,
+                        title = w.fullName.ifBlank { w.workerId },
+                        snippet = listOfNotNull(
+                            w.siteId?.let { "Site $it" },
+                            r.heartRate?.takeIf { it > 0 }?.let { "$it bpm" },
+                        ).joinToString(" · ").ifBlank { null },
+                    )
+                }
+            }
+        }
+    }
+
     val state: StateFlow<ContractorDashboardState> = contractorId.flatMapLatest { id ->
         if (id == null) return@flatMapLatest flowOf(ContractorDashboardState())
         combine(
             userRepository.observeSsos(id),
             alertRepository.observeIncidents(contractorId = id, siteId = null, limit = 500),
             trends,
-        ) { ssosOutcome, incidentsOutcome, trend ->
+            pins,
+        ) { ssosOutcome, incidentsOutcome, trend, mapPins ->
             when (ssosOutcome) {
                 is Outcome.Failure -> ContractorDashboardState(loading = false, error = ssosOutcome.error.message)
                 is Outcome.Success -> {
@@ -92,6 +128,7 @@ class ContractorDashboardViewModel @Inject constructor(
                         safetyScore = trend.lastOrNull()?.safetyPercentage ?: 100,
                         trends = trend,
                         incidents = incidents,
+                        mapPins = mapPins,
                     )
                 }
             }
@@ -184,6 +221,9 @@ data class SsoProfileState(
     val sites: List<ProjectSite> = emptyList(),
     val workers: List<Worker> = emptyList(),
     val edit: SsoEditForm? = null,
+    val deleting: Boolean = false,
+    val deleted: Boolean = false,
+    val deleteError: String? = null,
 ) {
     /** Workers belong to a site; the officer looks after everyone at theirs. */
     val siteWorkers: List<Worker>
@@ -215,10 +255,33 @@ class SsoProfileViewModel @Inject constructor(
     private val userRepository: UserRepository,
     private val projectRepository: ProjectRepository,
     private val workerRepository: WorkerRepository,
+    private val systemRepository: SystemRepository,
 ) : ViewModel() {
 
     private val args = MutableStateFlow<Pair<String, String>?>(null) // contractorId to uid
     private val edit = MutableStateFlow<SsoEditForm?>(null)
+    /** deleting, deleted, error */
+    private val deletion = MutableStateFlow(Triple(false, false, null as String?))
+
+    fun deleteSso() {
+        val (contractorId, uid) = args.value ?: return
+        if (deletion.value.first) return
+        val sso = state.value.sso
+        deletion.value = Triple(true, false, null)
+        viewModelScope.launch {
+            when (val r = userRepository.deleteSsoWithWorkers(contractorId, uid)) {
+                is Outcome.Success -> {
+                    systemRepository.logActivity(
+                        "Deleted Site Safety Officer ${sso?.fullName?.ifBlank { null } ?: sso?.email ?: uid}" +
+                            " and ${r.data} worker${if (r.data == 1) "" else "s"}",
+                        contractorId,
+                    )
+                    deletion.value = Triple(false, true, null)
+                }
+                is Outcome.Failure -> deletion.value = Triple(false, false, r.error.message)
+            }
+        }
+    }
 
     fun start(contractorId: String, uid: String) {
         if (args.value == null) args.value = contractorId to uid
@@ -232,7 +295,8 @@ class SsoProfileViewModel @Inject constructor(
             projectRepository.observeProjects(contractorId),
             workerRepository.observeWorkers(contractorId = contractorId, siteId = null),
             edit,
-        ) { ssosOutcome, sitesOutcome, workersOutcome, form ->
+            deletion,
+        ) { ssosOutcome, sitesOutcome, workersOutcome, form, (deleting, deleted, deleteError) ->
             when (ssosOutcome) {
                 is Outcome.Failure -> SsoProfileState(loading = false, error = ssosOutcome.error.message)
                 is Outcome.Success -> SsoProfileState(
@@ -241,6 +305,9 @@ class SsoProfileViewModel @Inject constructor(
                     sites = (sitesOutcome as? Outcome.Success)?.data.orEmpty(),
                     workers = (workersOutcome as? Outcome.Success)?.data.orEmpty(),
                     edit = form,
+                    deleting = deleting,
+                    deleted = deleted,
+                    deleteError = deleteError,
                 )
             }
         }
@@ -255,7 +322,8 @@ class SsoProfileViewModel @Inject constructor(
             lastName = sso.lastName,
             phone = sso.phone,
             siteId = site,
-            customSite = site.isNotBlank() && s.siteOptions.none { it.projectId == site },
+            // Sites are picked from the list now; legacy IDs still appear in siteOptions.
+            customSite = false,
         )
     }
 
@@ -272,11 +340,11 @@ class SsoProfileViewModel @Inject constructor(
         }.copy(errors = f.errors - field, formError = null)
     }
 
-    /** Pick a known site, or null to switch to typing a custom site ID. */
-    fun pickSite(siteId: String?) = edit.update { f ->
+    /** Pick one of the contractor's sites, or blank for none. */
+    fun pickSite(siteId: String) = edit.update { f ->
         f?.copy(
-            siteId = siteId.orEmpty(),
-            customSite = siteId == null,
+            siteId = siteId,
+            customSite = false,
             errors = f.errors - "siteId",
             formError = null,
         )
@@ -323,21 +391,38 @@ data class AddSsoState(
     val email: String = "",
     val phone: String = "",
     val tempPassword: String = "",
+    /** A site ID, blank for none, or [CREATE_NEW_SITE]. */
     val siteId: String = "",
+    val sites: List<ProjectSite> = emptyList(),
+    /** Only used when [siteId] is [CREATE_NEW_SITE]. */
+    val newSiteName: String = "",
+    val newSiteAddress: String = "",
     val errors: Map<String, String> = emptyMap(),
     val submitting: Boolean = false,
     val created: Boolean = false,
     val formError: String? = null,
-)
+) {
+    val creatingSite get() = siteId == CREATE_NEW_SITE
+}
 
 @HiltViewModel
 class AddSsoViewModel @Inject constructor(
     private val accountRepository: AccountRepository,
     private val userRepository: UserRepository,
+    private val projectRepository: ProjectRepository,
+    private val systemRepository: SystemRepository,
 ) : ViewModel() {
 
     private var contractorId: String = ""
-    fun bind(id: String) { contractorId = id }
+    fun bind(id: String) {
+        if (contractorId.isNotEmpty()) return
+        contractorId = id
+        viewModelScope.launch {
+            projectRepository.observeProjects(id).collect { outcome ->
+                (outcome as? Outcome.Success)?.let { s -> _state.update { it.copy(sites = s.data) } }
+            }
+        }
+    }
 
     private val _state = MutableStateFlow(AddSsoState())
     val state: StateFlow<AddSsoState> = _state.asStateFlow()
@@ -352,6 +437,8 @@ class AddSsoViewModel @Inject constructor(
             "phone" -> it.copy(phone = value)
             "tempPassword" -> it.copy(tempPassword = value)
             "siteId" -> it.copy(siteId = value)
+            "newSiteName" -> it.copy(newSiteName = value)
+            "newSiteAddress" -> it.copy(newSiteAddress = value)
             else -> it
         }
         val nextErrors = if (field == "email") {
@@ -380,6 +467,7 @@ class AddSsoViewModel @Inject constructor(
             Validators.email(s.email)?.let { put("email", it) }
             Validators.phone(formattedPhone, required = false)?.let { put("phone", it) }
             Validators.password(s.tempPassword)?.let { put("tempPassword", it) }
+            if (s.creatingSite && s.newSiteName.isBlank()) put("newSiteName", "Enter the new site's name")
         }
         if (errors.isNotEmpty()) {
             _state.update { it.copy(errors = errors) }
@@ -403,6 +491,25 @@ class AddSsoViewModel @Inject constructor(
                     return@launch
                 }
             }
+            val siteId = if (s.creatingSite) {
+                val details = SiteDetails(name = s.newSiteName.trim(), address = s.newSiteAddress.trim())
+                when (val site = projectRepository.createProject(contractorId, details)) {
+                    is Outcome.Success -> {
+                        systemRepository.logActivity(
+                            "Contractor created project site: ${details.name} (${site.data})", contractorId,
+                        )
+                        // Keep the new site selected, so a failure below doesn't create it twice.
+                        _state.update { it.copy(siteId = site.data, newSiteName = "", newSiteAddress = "") }
+                        site.data
+                    }
+                    is Outcome.Failure -> {
+                        _state.update { it.copy(submitting = false, formError = site.error.message) }
+                        return@launch
+                    }
+                }
+            } else {
+                s.siteId.ifBlank { null }
+            }
             val result = accountRepository.createUser(
                 email = s.email,
                 tempPassword = s.tempPassword,
@@ -413,10 +520,17 @@ class AddSsoViewModel @Inject constructor(
                 phone = formattedPhone,
                 role = UserRole.SSO,
                 contractorId = contractorId,
-                siteId = s.siteId.ifBlank { null },
+                siteId = siteId,
+                organizationFromUid = contractorId,
             )
             when (result) {
-                is Outcome.Success -> _state.update { it.copy(submitting = false, created = true) }
+                is Outcome.Success -> {
+                    systemRepository.logActivity(
+                        "Created Site Safety Officer: ${s.firstName.trim()} ${s.lastName.trim()} (${s.email.trim()})",
+                        contractorId,
+                    )
+                    _state.update { it.copy(submitting = false, created = true) }
+                }
                 is Outcome.Failure -> _state.update { it.copy(submitting = false, formError = result.error.message) }
             }
         }

@@ -1,6 +1,8 @@
 package com.jtexpress.bevest.data.repository
 
 import com.google.firebase.Timestamp
+import com.google.firebase.database.FirebaseDatabase
+import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import com.jtexpress.bevest.data.firebase.FirebasePaths
 import com.jtexpress.bevest.data.firebase.snapshots
@@ -27,6 +29,7 @@ import javax.inject.Singleton
 @Singleton
 class UserRepositoryImpl @Inject constructor(
     private val firestore: FirebaseFirestore,
+    private val database: FirebaseDatabase,
 ) : UserRepository {
 
     private val users get() = firestore.collection(FirebasePaths.USERS)
@@ -150,6 +153,72 @@ class UserRepositoryImpl @Inject constructor(
         Outcome.Success(Unit)
     } catch (e: Exception) {
         Outcome.Failure(e.toAppError())
+    }
+
+    override suspend fun updateUserDetails(
+        uid: String,
+        firstName: String,
+        middleName: String,
+        lastName: String,
+        suffix: String,
+        phone: String,
+    ): Outcome<Unit> = try {
+        users.document(uid).update(
+            mapOf(
+                "firstName" to firstName.trim(),
+                "middleName" to middleName.trim(),
+                "lastName" to lastName.trim(),
+                "suffix" to suffix.trim(),
+                "phone" to Validators.formatPhoneWithCountryCode(phone),
+            ),
+        ).await()
+        Outcome.Success(Unit)
+    } catch (e: Exception) {
+        Outcome.Failure(e.toAppError())
+    }
+
+    override suspend fun deleteSsoWithWorkers(contractorId: String, ssoUid: String): Outcome<Int> = try {
+        val sso = users.document(ssoUid).get().await()
+        val ssoSite = sso.getString("siteId")?.takeIf { it.isNotBlank() }
+        // Another active officer on the same site still looks after its workers, so a
+        // site match alone only counts when this officer is the site's only one.
+        val siteShared = ssoSite != null && users
+            .whereEqualTo("contractorId", contractorId)
+            .limit(200)
+            .get().await().documents
+            .any { it.id != ssoUid && it.getString("siteId") == ssoSite && it.getBoolean("active") != false }
+        val workers = firestore.collection(FirebasePaths.WORKERS)
+            .whereEqualTo("contractorId", contractorId)
+            .get().await().documents
+            .filter { w ->
+                w.getString("createdBy") == ssoUid ||
+                    w.getString("ssoId") == ssoUid ||
+                    (!siteShared && ssoSite != null && w.getString("siteId") == ssoSite)
+            }
+        // The officer first: if the database refuses this, nothing else has changed yet.
+        users.document(ssoUid).delete().await()
+        workers.forEach { runCatching { removeWorker(it) } }
+        Outcome.Success(workers.size)
+    } catch (e: Exception) {
+        Outcome.Failure(e.toAppError())
+    }
+
+    /** Frees the worker's vest and live data, then deletes the worker, as the web does. */
+    private suspend fun removeWorker(worker: DocumentSnapshot) {
+        val workerId = worker.id
+        val vestId = worker.getString("assignedVestId")?.trim()?.takeIf { it.isNotEmpty() }
+        if (vestId != null) {
+            runCatching {
+                firestore.collection(FirebasePaths.VESTS).document(vestId).update(
+                    mapOf("assignedWorkerId" to null, "status" to "AVAILABLE", "openAssignmentId" to null),
+                ).await()
+            }
+            runCatching { database.getReference("vestsLive/$vestId/assignedWorkerId").removeValue().await() }
+            runCatching { database.getReference("vestToWorker/$vestId").removeValue().await() }
+        }
+        runCatching { database.getReference("workerToVest/$workerId").removeValue().await() }
+        runCatching { database.getReference("liveReadings/$workerId").removeValue().await() }
+        worker.reference.delete().await()
     }
 
     override suspend fun updateSubscription(uid: String, subscription: Subscription): Outcome<Unit> = try {

@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuBox
@@ -45,6 +46,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jtexpress.bevest.domain.model.SafetyStatus
 import com.jtexpress.bevest.domain.model.User
 import com.jtexpress.bevest.domain.model.UserRole
+import com.jtexpress.bevest.domain.model.Vest
+import com.jtexpress.bevest.ui.common.QrCode
 import com.jtexpress.bevest.navigation.Routes
 import com.jtexpress.bevest.ui.common.BevestCard
 import com.jtexpress.bevest.ui.common.BevestScaffold
@@ -315,7 +318,7 @@ fun AdminUsersScreen(
             ExtendedFloatingActionButton(
                 onClick = onAdd,
                 icon = { Icon(BevestIcons.Add, contentDescription = null) },
-                text = { Text("Register user") },
+                text = { Text("Add contractor") },
             )
         },
     ) { padding ->
@@ -336,7 +339,6 @@ fun AdminUsersScreen(
                         FilterOption(ALL_ROLES, "All roles", state.all.size),
                         FilterOption(UserRole.SSO.name, "SSO", state.count(UserRole.SSO)),
                         FilterOption(UserRole.CONTRACTOR.name, "Contractor", state.count(UserRole.CONTRACTOR)),
-                        FilterOption(UserRole.ADMIN.name, "Admin", state.count(UserRole.ADMIN)),
                     ),
                     selectedKey = state.roleFilter,
                     onSelect = viewModel::setRoleFilter,
@@ -411,7 +413,7 @@ fun AddUserScreen(
     LaunchedEffect(state.created) { if (state.created) onDone() }
 
     BevestScaffold(
-        title = "Register new user",
+        title = "Register new contractor",
         subtitle = "User Management",
         onBack = onDone,
     ) { padding ->
@@ -454,6 +456,7 @@ fun AddUserScreen(
                     "Phone",
                     error = state.errors["phone"],
                     keyboardType = KeyboardType.Phone,
+                    required = true,
                 )
                 FormField(
                     state.email,
@@ -467,24 +470,11 @@ fun AddUserScreen(
             }
 
             FormSection(title = "Access") {
-                PickerField(
-                    label = "Assign role",
-                    selected = state.role.label(),
-                    options = listOf(UserRole.SSO, UserRole.CONTRACTOR, UserRole.ADMIN)
-                        .map { it.label() to { viewModel.setRole(it) } },
+                DetailRow(
+                    label = "Role",
+                    value = "Contractor — they choose a plan, create sites and add their own Site Safety Officers.",
+                    icon = BevestIcons.WorkerId,
                 )
-                if (state.role == UserRole.SSO) {
-                    PickerField(
-                        label = "Contractor",
-                        selected = state.contractors.firstOrNull { it.uid == state.contractorId }
-                            ?.let { it.fullName.ifBlank { it.email } }
-                            ?: "Choose a contractor",
-                        options = state.contractors.map { c ->
-                            c.fullName.ifBlank { c.email } to { viewModel.setContractor(c.uid) }
-                        },
-                        error = state.errors["contractorId"],
-                    )
-                }
                 FormField(
                     state.tempPassword,
                     { viewModel.update("tempPassword", it) },
@@ -505,7 +495,7 @@ fun AddUserScreen(
             state.formError?.let { ErrorNote(it) }
 
             PrimaryButton(
-                text = "Create user",
+                text = "Create contractor",
                 onClick = { viewModel.submit(actorId) },
                 loading = state.submitting,
                 loadingText = "Creating…",
@@ -561,7 +551,11 @@ fun AdminUserDetailScreen(
     val palette = LocalStatusPalette.current
     var confirm by remember { mutableStateOf(false) }
 
-    BevestScaffold(title = "User", onBack = onBack) { padding ->
+    val edit = state.edit
+    BevestScaffold(
+        title = if (edit != null) "Edit user" else "User",
+        onBack = if (edit != null) viewModel::cancelEdit else onBack,
+    ) { padding ->
         when {
             state.loading -> DetailSkeleton(Modifier.padding(padding))
 
@@ -569,6 +563,15 @@ fun AdminUserDetailScreen(
 
             state.user == null -> ErrorState(
                 "That user no longer exists.",
+                modifier = Modifier.padding(padding),
+            )
+
+            edit != null -> UserEditFormContent(
+                form = edit,
+                email = state.user.email,
+                onChange = viewModel::updateEdit,
+                onSave = { viewModel.saveEdit(actorId) },
+                onCancel = viewModel::cancelEdit,
                 modifier = Modifier.padding(padding),
             )
 
@@ -617,6 +620,19 @@ fun AdminUserDetailScreen(
                         valueColor = if (u.active) null else palette.offline,
                     )
 
+                    SectionHeader("Manage")
+                    SecondaryButton(
+                        text = "Edit details",
+                        onClick = viewModel::startEdit,
+                        icon = BevestIcons.Profile,
+                    )
+                    SecondaryButton(
+                        text = "Send password reset email",
+                        onClick = { viewModel.sendPasswordReset(actorId) },
+                        icon = BevestIcons.Refresh,
+                        loading = state.sendingReset,
+                    )
+
                     // An admin disabling their own account would lock themselves out.
                     if (!isSelf) {
                         if (u.active) {
@@ -651,6 +667,47 @@ fun AdminUserDetailScreen(
     }
 }
 
+@Composable
+private fun UserEditFormContent(
+    form: UserEditForm,
+    email: String,
+    onChange: (String, String) -> Unit,
+    onSave: () -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = Spacing.gutter, vertical = Spacing.lg),
+        verticalArrangement = Arrangement.spacedBy(Spacing.xl),
+    ) {
+        FormSection(title = "Name") {
+            FormField(form.firstName, { onChange("firstName", it) }, "First name", error = form.errors["firstName"], required = true)
+            FormField(form.middleName, { onChange("middleName", it) }, "Middle name (Optional)")
+            FormField(form.lastName, { onChange("lastName", it) }, "Last name", error = form.errors["lastName"], required = true)
+            FormField(form.suffix, { onChange("suffix", it) }, "Suffix (Optional)")
+        }
+        FormSection(title = "Contact") {
+            FormField(email, {}, "Email", helper = "The sign-in email cannot be changed", enabled = false)
+            FormField(
+                form.phone,
+                { onChange("phone", it) },
+                "Phone",
+                error = form.errors["phone"],
+                keyboardType = KeyboardType.Phone,
+                imeAction = ImeAction.Done,
+                onImeAction = onSave,
+            )
+        }
+        form.formError?.let { ErrorNote(it) }
+        PrimaryButton(text = "Save changes", onClick = onSave, loading = form.saving, loadingText = "Saving…")
+        SecondaryButton(text = "Cancel", onClick = onCancel)
+        Spacer(Modifier.height(Spacing.lg))
+    }
+}
+
 // ----------------------------------------------------------------- system
 
 @Composable
@@ -662,6 +719,9 @@ fun AdminSystemScreen(
     val state = viewModel.state.collectAsStateWithLifecycle().value
     val palette = LocalStatusPalette.current
     var confirmMaintenance by remember { mutableStateOf(false) }
+    var qrFor by remember { mutableStateOf<Vest?>(null) }
+    var pendingUnassign by remember { mutableStateOf<Vest?>(null) }
+    var pendingDelete by remember { mutableStateOf<Vest?>(null) }
 
     BevestScaffold(
         title = "System Management",
@@ -695,6 +755,23 @@ fun AdminSystemScreen(
                             StatusSlice("Maintenance", state.maintenance, palette.warning),
                         ),
                     )
+                }
+
+                if (state.vests.isEmpty()) {
+                    Text(
+                        "No vests in your company yet. Vests appear here once an SSO pairs them.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    state.vests.forEach { vest ->
+                        VestFleetRow(
+                            vest = vest,
+                            onQr = { qrFor = vest },
+                            onUnassign = { pendingUnassign = vest },
+                            onDelete = { pendingDelete = vest },
+                        )
+                    }
                 }
 
                 SectionHeader(
@@ -752,6 +829,44 @@ fun AdminSystemScreen(
         }
     }
 
+    qrFor?.let { vest ->
+        AlertDialog(
+            onDismissRequest = { qrFor = null },
+            title = { Text("Vest ${vest.vestId}") },
+            text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                    QrCode(content = vest.vestId, contentDescription = "QR code for vest ${vest.vestId}")
+                    Spacer(Modifier.height(Spacing.sm))
+                    Text(
+                        "Scan this label when pairing. Take a screenshot to print it.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            },
+            confirmButton = { TextButton(onClick = { qrFor = null }) { Text("Close") } },
+        )
+    }
+    pendingUnassign?.let { vest ->
+        ConfirmationDialog(
+            title = "Unassign vest?",
+            message = "Unassign vest ${vest.vestId} from worker ${vest.assignedWorkerId}? " +
+                "The worker stops being monitored until they get a vest again.",
+            confirmLabel = "Unassign",
+            onConfirm = { pendingUnassign = null; viewModel.unassign(vest, actorId) },
+            onDismiss = { pendingUnassign = null },
+        )
+    }
+    pendingDelete?.let { vest ->
+        ConfirmationDialog(
+            title = "Delete vest ${vest.vestId}?",
+            message = "Permanently delete this vest: its worker is unassigned, and its assignment history " +
+                "and live data are removed. This can't be undone.",
+            confirmLabel = "Delete vest",
+            onConfirm = { pendingDelete = null; viewModel.delete(vest, actorId) },
+            onDismiss = { pendingDelete = null },
+        )
+    }
+
     if (confirmMaintenance) {
         ConfirmationDialog(
             title = "Turn on maintenance mode?",
@@ -764,6 +879,36 @@ fun AdminSystemScreen(
             },
             onDismiss = { confirmMaintenance = false },
         )
+    }
+}
+
+@Composable
+private fun VestFleetRow(
+    vest: Vest,
+    onQr: () -> Unit,
+    onUnassign: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    BevestCard {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.md)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("Vest ${vest.vestId}", style = MaterialTheme.typography.titleSmall)
+                Text(
+                    vest.assignedWorkerId?.takeIf { it.isNotBlank() }?.let { "Assigned to $it" } ?: "Not assigned",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text(vest.status.name.lowercase().replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.labelMedium)
+        }
+        Spacer(Modifier.height(Spacing.md))
+        Row(horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
+            SecondaryButton(text = "QR label", onClick = onQr, modifier = Modifier.weight(1f))
+            if (!vest.assignedWorkerId.isNullOrBlank()) {
+                SecondaryButton(text = "Unassign", onClick = onUnassign, modifier = Modifier.weight(1f))
+            }
+            DangerButton(text = "Delete", onClick = onDelete, modifier = Modifier.weight(1f))
+        }
     }
 }
 

@@ -20,5 +20,11 @@ interface AccountRepository {
         role: UserRole,
         contractorId: String?,
         siteId: String?,
+        /**
+         * The account the new user belongs under (the Admin creating a Contractor, or the
+         * Contractor creating an SSO). Its construction company is copied onto the new
+         * account, as the web portal does, so company data stays separated.
+         */
+        organizationFromUid: String? = null,
     ): Outcome<String>
 }

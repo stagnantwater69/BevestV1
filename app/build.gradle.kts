@@ -126,6 +126,8 @@ dependencies {
 
     // QR / barcode scanning
     implementation(libs.mlkit.barcode.scanning)
+    // QR label generation (admin vest fleet)
+    implementation(libs.zxing.core)
     implementation(libs.androidx.camera.core)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)

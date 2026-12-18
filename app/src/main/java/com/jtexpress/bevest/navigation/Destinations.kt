@@ -33,6 +33,8 @@ object Routes {
     const val CONTRACTOR_REPORT_DETAIL = "contractor_report_detail" // /{monthKey}
     const val CONTRACTOR_INCIDENTS = "contractor_incidents"
     const val CONTRACTOR_SUBSCRIPTION = "contractor_subscription"
+    const val CONTRACTOR_SITES = "contractor_sites"
+    const val CONTRACTOR_SITE_FORM = "contractor_site_form" // /{siteId} — "new" to create
 
     // SSO
     const val SSO_DASHBOARD = "sso_dashboard"

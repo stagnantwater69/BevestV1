@@ -105,6 +105,20 @@ class AdminDashboardViewModel @Inject constructor(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AdminDashboardState())
 }
 
+/**
+ * The accounts an admin manages, as on the web: Contractors and Site Safety Officers
+ * (not themselves or other admins), and only in the admin's construction company when
+ * they belong to one.
+ */
+fun manageableUsers(all: List<User>, adminUid: String?): List<User> {
+    val orgId = adminUid?.let { uid -> all.firstOrNull { it.uid == uid }?.organizationId }
+    return all.filter { u ->
+        u.uid != adminUid &&
+            (u.role == UserRole.CONTRACTOR || u.role == UserRole.SSO) &&
+            (orgId == null || u.organizationId == orgId)
+    }
+}
+
 /** Role filter keys for the user list; [ALL_ROLES] shows everyone. */
 const val ALL_ROLES = "ALL"
 
@@ -136,8 +150,10 @@ data class UserListState(
 @HiltViewModel
 class AdminUsersViewModel @Inject constructor(
     userRepository: UserRepository,
+    authRepository: AuthRepository,
 ) : ViewModel() {
 
+    private val currentUid = authRepository.currentUserId()
     private val controls = MutableStateFlow(UserListState())
 
     val state: StateFlow<UserListState> = combine(
@@ -145,7 +161,7 @@ class AdminUsersViewModel @Inject constructor(
         controls,
     ) { outcome, c ->
         when (outcome) {
-            is Outcome.Success -> c.copy(loading = false, error = null, all = outcome.data)
+            is Outcome.Success -> c.copy(loading = false, error = null, all = manageableUsers(outcome.data, currentUid))
             is Outcome.Failure -> c.copy(loading = false, error = outcome.error.message)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UserListState())
@@ -157,11 +173,24 @@ class AdminUsersViewModel @Inject constructor(
     fun toggleSort() = controls.update { it.copy(sortAscending = !it.sortAscending) }
 }
 
+data class UserEditForm(
+    val firstName: String,
+    val middleName: String,
+    val lastName: String,
+    val suffix: String,
+    val phone: String,
+    val errors: Map<String, String> = emptyMap(),
+    val saving: Boolean = false,
+    val formError: String? = null,
+)
+
 data class UserDetailState(
     val loading: Boolean = true,
     val error: String? = null,
     val user: User? = null,
     val message: String? = null,
+    val edit: UserEditForm? = null,
+    val sendingReset: Boolean = false,
 )
 
 @HiltViewModel
@@ -169,20 +198,94 @@ class AdminUserDetailViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     private val userRepository: UserRepository,
     private val systemRepository: SystemRepository,
+    private val authRepository: AuthRepository,
 ) : ViewModel() {
 
     private val uid: String = savedStateHandle.get<String>("uid").orEmpty()
     private val message = MutableStateFlow<String?>(null)
+    private val edit = MutableStateFlow<UserEditForm?>(null)
+    private val sendingReset = MutableStateFlow(false)
 
     val state: StateFlow<UserDetailState> = combine(
         userRepository.observeUser(uid),
         message,
-    ) { outcome, msg ->
+        edit,
+        sendingReset,
+    ) { outcome, msg, form, resetting ->
         when (outcome) {
-            is Outcome.Success -> UserDetailState(loading = false, user = outcome.data, message = msg)
+            is Outcome.Success -> UserDetailState(
+                loading = false,
+                user = outcome.data,
+                message = msg,
+                edit = form,
+                sendingReset = resetting,
+            )
             is Outcome.Failure -> UserDetailState(loading = false, error = outcome.error.message)
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UserDetailState())
+
+    fun startEdit() {
+        val u = state.value.user ?: return
+        message.value = null
+        edit.value = UserEditForm(u.firstName, u.middleName, u.lastName, u.suffix, u.phone)
+    }
+
+    fun cancelEdit() { edit.value = null }
+
+    fun updateEdit(field: String, value: String) = edit.update { f ->
+        f ?: return@update null
+        when (field) {
+            "firstName" -> f.copy(firstName = value)
+            "middleName" -> f.copy(middleName = value)
+            "lastName" -> f.copy(lastName = value)
+            "suffix" -> f.copy(suffix = value)
+            "phone" -> f.copy(phone = value)
+            else -> f
+        }.copy(errors = f.errors - field, formError = null)
+    }
+
+    fun saveEdit(actorId: String) {
+        val f = edit.value ?: return
+        if (f.saving) return
+        val phone = Validators.formatPhoneWithCountryCode(f.phone)
+        val errors = buildMap {
+            Validators.required(f.firstName, "First name")?.let { put("firstName", it) }
+            Validators.required(f.lastName, "Last name")?.let { put("lastName", it) }
+            Validators.phone(phone, required = false)?.let { put("phone", it) }
+        }
+        if (errors.isNotEmpty()) { edit.value = f.copy(errors = errors); return }
+        edit.value = f.copy(saving = true, formError = null)
+        viewModelScope.launch {
+            when (val r = userRepository.updateUserDetails(uid, f.firstName, f.middleName, f.lastName, f.suffix, phone)) {
+                is Outcome.Success -> {
+                    val email = state.value.user?.email ?: uid
+                    systemRepository.logActivity(
+                        "Updated profile details for ${f.firstName.trim()} ${f.lastName.trim()} ($email)", actorId,
+                    )
+                    edit.value = null
+                    message.value = "Profile updated."
+                }
+                is Outcome.Failure -> edit.value = f.copy(saving = false, formError = r.error.message)
+            }
+        }
+    }
+
+    /** Emails the user a link to set a new password, as the web admin's "Send reset" does. */
+    fun sendPasswordReset(actorId: String) {
+        val email = state.value.user?.email?.trim().orEmpty()
+        if (email.isEmpty() || sendingReset.value) return
+        sendingReset.value = true
+        viewModelScope.launch {
+            message.value = when (val r = authRepository.sendPasswordReset(email)) {
+                is Outcome.Success -> {
+                    systemRepository.logActivity("Sent password reset email to $email", actorId)
+                    "Password reset link sent to $email."
+                }
+                is Outcome.Failure -> r.error.message
+            }
+            sendingReset.value = false
+        }
+    }
 
     fun setActive(active: Boolean, actorId: String) {
         val email = state.value.user?.email ?: uid
@@ -207,7 +310,8 @@ data class AddUserState(
     val suffix: String = "",
     val email: String = "",
     val phone: String = "",
-    val role: UserRole = UserRole.SSO,
+    /** Admins create Contractor accounts only, as on the web; Contractors add their SSOs. */
+    val role: UserRole = UserRole.CONTRACTOR,
     /** The contractor an SSO reports to; only used when [role] is SSO. */
     val contractorId: String? = null,
     val contractors: List<User> = emptyList(),
@@ -218,7 +322,7 @@ data class AddUserState(
     val formError: String? = null,
 )
 
-/** "Register new user" — any role, with the same generated password format as the web. */
+/** "Register new contractor" — the same account the web admin creates. */
 @HiltViewModel
 class AddUserViewModel @Inject constructor(
     userRepository: UserRepository,
@@ -277,11 +381,8 @@ class AddUserViewModel @Inject constructor(
             Validators.required(s.firstName, "First name")?.let { put("firstName", it) }
             Validators.required(s.lastName, "Last name")?.let { put("lastName", it) }
             Validators.email(s.email)?.let { put("email", it) }
-            Validators.phone(formattedPhone, required = false)?.let { put("phone", it) }
+            Validators.phone(formattedPhone, required = true)?.let { put("phone", it) }
             Validators.password(s.tempPassword)?.let { put("tempPassword", it) }
-            if (s.role == UserRole.SSO && s.contractorId.isNullOrBlank()) {
-                put("contractorId", "Choose the contractor this officer reports to")
-            }
         }
         if (errors.isNotEmpty()) { _state.update { it.copy(errors = errors) }; return }
         _state.update { it.copy(submitting = true, formError = null) }
@@ -294,18 +395,14 @@ class AddUserViewModel @Inject constructor(
                 lastName = s.lastName,
                 suffix = s.suffix,
                 phone = formattedPhone,
-                role = s.role,
-                contractorId = if (s.role == UserRole.SSO) s.contractorId else null,
+                role = UserRole.CONTRACTOR,
+                contractorId = null,
                 siteId = null,
+                organizationFromUid = actorId,
             )
             when (result) {
                 is Outcome.Success -> {
-                    val label = when (s.role) {
-                        UserRole.ADMIN -> "Admin"
-                        UserRole.CONTRACTOR -> "Contractor"
-                        else -> "SSO"
-                    }
-                    systemRepository.logActivity("$label account created for ${s.email}", actorId)
+                    systemRepository.logActivity("Contractor account created for ${s.email.trim()}", actorId)
                     _state.update { it.copy(submitting = false, created = true) }
                 }
                 is Outcome.Failure -> _state.update { it.copy(submitting = false, formError = result.error.message) }
@@ -329,25 +426,56 @@ data class AdminSystemState(
 
 @HiltViewModel
 class AdminSystemViewModel @Inject constructor(
-    vestRepository: VestRepository,
+    private val vestRepository: VestRepository,
     private val settingsRepository: SettingsRepository,
     private val systemRepository: SystemRepository,
+    userRepository: UserRepository,
+    authRepository: AuthRepository,
 ) : ViewModel() {
 
     private val message = MutableStateFlow<String?>(null)
+    private val currentUid = authRepository.currentUserId()
 
     val state: StateFlow<AdminSystemState> = combine(
         vestRepository.observeVests(),
         settingsRepository.observeMaintenanceMode(),
         message,
-    ) { vestsOutcome, maintenance, msg ->
+        userRepository.observeAllUsers(),
+    ) { vestsOutcome, maintenance, msg, usersOutcome ->
+        val users = (usersOutcome as? Outcome.Success)?.data.orEmpty()
+        val orgId = currentUid?.let { uid -> users.firstOrNull { it.uid == uid }?.organizationId }
         AdminSystemState(
             loading = false,
-            vests = (vestsOutcome as? Outcome.Success)?.data.orEmpty(),
+            vests = companyVests((vestsOutcome as? Outcome.Success)?.data.orEmpty(), orgId),
             maintenanceMode = maintenance,
             message = msg,
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AdminSystemState())
+
+    /** Admin override: frees a vest from its worker so an SSO can pair it again. */
+    fun unassign(vest: Vest, actorId: String) {
+        viewModelScope.launch {
+            message.value = when (val r = vestRepository.unassignVest(vest.vestId, actorId)) {
+                is Outcome.Success -> {
+                    systemRepository.logActivity("Unassigned vest: ${vest.vestId}", actorId)
+                    "Vest ${vest.vestId} is unassigned and available for pairing."
+                }
+                is Outcome.Failure -> r.error.message
+            }
+        }
+    }
+
+    fun delete(vest: Vest, actorId: String) {
+        viewModelScope.launch {
+            message.value = when (val r = vestRepository.deleteVest(vest.vestId)) {
+                is Outcome.Success -> {
+                    systemRepository.logActivity("Permanently deleted vest: ${vest.vestId} and removed all remnants", actorId)
+                    "Vest ${vest.vestId} was deleted."
+                }
+                is Outcome.Failure -> r.error.message
+            }
+        }
+    }
 
     fun setMaintenance(enabled: Boolean, actorId: String) {
         viewModelScope.launch {
@@ -361,6 +489,14 @@ class AdminSystemViewModel @Inject constructor(
         }
     }
 }
+
+/**
+ * The vests an admin sees, as on the web: only ones claimed into a company directory
+ * (never unclaimed developer stock), and only their own company's when they have one.
+ */
+fun companyVests(all: List<Vest>, orgId: String?): List<Vest> =
+    all.filter { it.inCompanyDirectory && (orgId == null || it.organizationId == orgId) }
+        .sortedBy { it.vestId }
 
 data class ActivityState(
     val loading: Boolean = true,
