@@ -221,9 +221,12 @@ fun DocumentSnapshot.toIncident(): Incident {
 fun DocumentSnapshot.toProjectSite(): ProjectSite = ProjectSite(
     projectId = id,
     contractorId = str("contractorId"),
-    name = str("name"),
-    location = str("location"),
+    name = str("name").ifBlank { id },
+    location = strOrNull("address")?.takeIf { it.isNotBlank() } ?: str("location"),
     active = bool("active", true),
+    startDate = strOrNull("startDate")?.takeIf { it.isNotBlank() },
+    durationMonths = int("durationMonths"),
+    organizationId = strOrNull("organizationId")?.takeIf { it.isNotBlank() },
 )
 
 fun DocumentSnapshot.toVestAssignment(): VestAssignment = VestAssignment(

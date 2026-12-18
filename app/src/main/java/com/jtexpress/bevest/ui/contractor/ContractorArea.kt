@@ -62,6 +62,7 @@ fun ContractorArea(
         navController = navController,
         tabs = buildList {
             add(BottomTab(Routes.CONTRACTOR_DASHBOARD, "Dashboard", BevestIcons.Dashboard))
+            add(BottomTab(Routes.CONTRACTOR_SITES, "Sites", BevestIcons.Location))
             add(BottomTab(Routes.CONTRACTOR_SSOS, "SSO", BevestIcons.Officer))
             add(BottomTab(Routes.CONTRACTOR_REPORTS, "Reports", BevestIcons.Reports))
             add(BottomTab(Routes.CONTRACTOR_SUBSCRIPTION, "Plan", BevestIcons.Subscription))
@@ -77,6 +78,18 @@ fun ContractorArea(
                 onOpenIncidents = { navController.navigate(Routes.CONTRACTOR_INCIDENTS) },
                 onOpenSubscription = { navController.openTab(Routes.CONTRACTOR_SUBSCRIPTION) },
             )
+        }
+        composable(Routes.CONTRACTOR_SITES) {
+            ContractorSitesScreen(
+                user = user,
+                onAdd = { navController.navigate(Routes.withArg(Routes.CONTRACTOR_SITE_FORM, SiteFormViewModel.NEW)) },
+                onEdit = { id ->
+                    navController.navigate(Routes.withArg(Routes.CONTRACTOR_SITE_FORM, android.net.Uri.encode(id)))
+                },
+            )
+        }
+        composable("${Routes.CONTRACTOR_SITE_FORM}/{siteId}") {
+            SiteFormScreen(user = user, onDone = { navController.popBackStack() })
         }
         composable(Routes.CONTRACTOR_SUBSCRIPTION) {
             ContractorSubscriptionScreen(

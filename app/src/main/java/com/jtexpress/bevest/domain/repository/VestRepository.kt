@@ -40,6 +40,12 @@ interface VestRepository {
 
     suspend fun unassignVest(vestId: String, unassignedBy: String): Outcome<Unit>
 
+    /**
+     * Admin only: permanently removes a vest — frees its worker, deletes its assignment
+     * history and live data, then the vest record — as the web portal does.
+     */
+    suspend fun deleteVest(vestId: String): Outcome<Unit>
+
     /** Unassign [oldVestId], assign [newVestId] to the same worker, keep incident history. */
     suspend fun replaceVest(oldVestId: String, newVestId: String, assignedBy: String): Outcome<Unit>
 
